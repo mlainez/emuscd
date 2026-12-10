@@ -1842,9 +1842,21 @@ void efx_time_control_refresh(struct Engine *engine)
    harmonic 0.26 to 0.37 against 1/3 and fifth 0.18 to 0.24 against 1/5 -
    with a duty of 0.484 to 0.502. A sawtooth would put the duty far from a
    half and a strong second harmonic in the deviation; neither is there. */
+/* std::floor without the library call, which the baseline x86 targets
+   have no instruction for: the truncation, stepped down where it lies
+   above. A value past an int32_t's range goes to the library, and a whole
+   one is its own floor, sign of zero included. */
+inline double floor_of(double x)
+{
+  if (!(x > -2147483648.0 && x < 2147483648.0))
+    return std::floor(x);
+  const double whole = (double)(int32_t)x;
+  return whole > x ? whole - 1.0 : (whole == x ? x : whole);
+}
+
 float efx_mod_shape(unsigned shape, double phase)
 {
-  phase -= std::floor(phase);
+  phase -= floor_of(phase);
   if (shape == kEfxModParabola) {
     /* zero at the middle of the cycle, full sweep at its ends, so the
        delay runs upward from the nominal and its VELOCITY ramps linearly
