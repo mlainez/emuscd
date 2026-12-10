@@ -4313,8 +4313,8 @@ struct VoiceBatch {
 };
 
 /* Below this many frames a chunk renders its voices on the calling thread:
-   the resampling path asks for one native frame at a time, which leaves a
-   worker nothing to do but wait. */
+   a run cut short by the next MIDI event leaves a worker less to do than
+   waking it costs. */
 const size_t kThreadedMinFrames = 32u;
 
 void voice_batch_free(struct VoiceBatch *batch)
@@ -4565,11 +4565,13 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
   }
 }
 
-/* The host's frames. Each one takes the engine forward only as far as it
-   needs, so a parameter or note arriving between two host frames reaches
-   the next 32 kHz sample. That sample sits half a kernel ahead of the one
-   the host frame is centred on: an event reaches the output
-   kJvResampleHalf / 32000 s - 1 ms - after the frame it arrived at. */
+/* The host's frames. No event arrives inside one call, so the engine's own
+   frames are rendered a block at a time, and never further than the last
+   host frame of the call needs: a parameter or note arriving between two
+   calls reaches the next 32 kHz sample. That sample sits half a kernel
+   ahead of the one the host frame is centred on: an event reaches the
+   output kJvResampleHalf / 32000 s - 1 ms - after the frame it arrived
+   at. */
 void engine_render_jv(void *state, float *stereo, size_t frames)
 {
   struct Engine *engine = (struct Engine *)state;
@@ -4581,16 +4583,18 @@ void engine_render_jv(void *state, float *stereo, size_t frames)
     jv_render_native(engine, stereo, frames);
     return;
   }
-  for (size_t f = 0; f < frames; ++f) {
-    while (jv_resampler_needs_input(&engine->resampler)) {
-      float native[2] = {0.0f, 0.0f};
-      jv_render_native(engine, native, 1u);
-      jv_resampler_push(&engine->resampler, native[0], native[1]);
+  float native[kJvResampleBlock * 2];
+  for (size_t f = 0; f < frames;) {
+    size_t input;
+    size_t outputs =
+      jv_resampler_plan(&engine->resampler, frames - f, &input);
+    if (input) {
+      std::memset(native, 0, input * 2u * sizeof *native);
+      jv_render_native(engine, native, input);
+      jv_resampler_push(&engine->resampler, native, input);
     }
-    float l, r;
-    jv_resampler_pull(&engine->resampler, &l, &r);
-    stereo[2u * f] += l;
-    stereo[2u * f + 1u] += r;
+    jv_resampler_pull(&engine->resampler, stereo + f * 2u, outputs);
+    f += outputs;
   }
 }
 

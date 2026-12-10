@@ -5,6 +5,7 @@
 
 #include "jv1080_resample.h"
 
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,10 @@ double bessel_i0(double x)
   return sum;
 }
 
+/* The history's capacity: a kernel still in reach, and a block pushed
+   after it. */
+const int kHistoryFrames = 2 * kJvResampleHalf + kJvResampleBlock;
+
 }  // namespace
 
 bool jv_resampler_init(struct JvResampler *rs, double inputRate,
@@ -47,8 +52,12 @@ bool jv_resampler_init(struct JvResampler *rs, double inputRate,
   const int taps = 2 * kJvResampleHalf;
   rs->table = (float *)std::malloc((size_t)(kJvResamplePhases + 1) *
                                    (size_t)taps * sizeof *rs->table);
-  if (!rs->table)
+  rs->history = (float *)std::malloc((size_t)kHistoryFrames * 2u *
+                                     sizeof *rs->history);
+  if (!rs->table || !rs->history) {
+    jv_resampler_free(rs);
     return false;
+  }
   rs->ratio = inputRate / outputRate;
   double passHz = outputRate >= inputRate
     ? kPassHz : kPassHz * outputRate / inputRate;
@@ -81,40 +90,81 @@ void jv_resampler_free(struct JvResampler *rs)
   if (!rs)
     return;
   std::free(rs->table);
+  std::free(rs->history);
   rs->table = nullptr;
+  rs->history = nullptr;
 }
 
-/* The ring is primed with half a kernel of silence, so input sample 0 is
-   push number `half` and the first output is centred on it: the output's
-   time zero is the engine's time zero. */
+/* The history is primed with half a kernel of silence, so input sample 0
+   is push number `half` and the first output is centred on it: the
+   output's time zero is the engine's time zero. */
 void jv_resampler_reset(struct JvResampler *rs)
 {
-  if (!rs)
+  if (!rs || !rs->history)
     return;
-  std::memset(rs->ring, 0, sizeof rs->ring);
+  std::memset(rs->history, 0,
+              (size_t)kJvResampleHalf * 2u * sizeof *rs->history);
   rs->position = 0.0;
   rs->written = kJvResampleHalf;
+  rs->base = 0;
+  rs->held = kJvResampleHalf;
 }
 
-bool jv_resampler_needs_input(const struct JvResampler *rs)
+size_t jv_resampler_plan(const struct JvResampler *rs, size_t frames,
+                          size_t *input)
 {
-  long long i0 = (long long)std::floor(rs->position);
-  return rs->written <= i0 + 2 * kJvResampleHalf;
+  /* The positions the pull will visit, by the additions it makes. An
+     output at `position` reads pushes floor(position) + 1 onwards, a
+     kernel's worth, so it needs that many written. */
+  double position = rs->position;
+  size_t outputs = 0;
+  *input = 0;
+  while (outputs < frames && outputs < (size_t)kJvResampleBlock) {
+    long long needed =
+      (long long)position + 2 * kJvResampleHalf + 1 - rs->written;
+    if (needed > kJvResampleBlock) {
+      if (!outputs)
+        *input = (size_t)kJvResampleBlock;
+      break;
+    }
+    if (needed > 0)
+      *input = (size_t)needed;
+    position += rs->ratio;
+    ++outputs;
+  }
+  return outputs;
 }
 
-void jv_resampler_push(struct JvResampler *rs, float left, float right)
+void jv_resampler_push(struct JvResampler *rs, const float *stereo,
+                        size_t frames)
 {
-  int slot = (int)(rs->written & (kJvResampleRing - 1));
-  rs->ring[0][slot] = left;
-  rs->ring[1][slot] = right;
-  ++rs->written;
+  /* Nothing before the next output's first tap is read again. */
+  long long drop = (long long)rs->position + 1 - rs->base;
+  if (drop > (long long)rs->held)
+    drop = (long long)rs->held;
+  if (drop > 0) {
+    rs->held -= (size_t)drop;
+    rs->base += drop;
+    std::memmove(rs->history, rs->history + (size_t)drop * 2u,
+                 rs->held * 2u * sizeof *rs->history);
+  }
+  assert(rs->held + frames <= (size_t)kHistoryFrames);
+  std::memcpy(rs->history + rs->held * 2u, stereo,
+              frames * 2u * sizeof *rs->history);
+  rs->held += frames;
+  rs->written += (long long)frames;
 }
 
-void jv_resampler_pull(struct JvResampler *rs, float *left, float *right)
+namespace {
+
+/* One output frame at `position`, which is never negative, so the
+   conversion to an integer is its floor. */
+inline void resample_frame(const struct JvResampler *rs, double position,
+                           float *out)
 {
   const int taps = 2 * kJvResampleHalf;
-  long long i0 = (long long)std::floor(rs->position);
-  double frac = rs->position - (double)i0;
+  long long i0 = (long long)position;
+  double frac = position - (double)i0;
   double u = frac * (double)kJvResamplePhases;
   int p = (int)u;
   if (p >= kJvResamplePhases)
@@ -124,17 +174,28 @@ void jv_resampler_pull(struct JvResampler *rs, float *left, float *right)
   const float *b = a + taps;
   /* Push number of the first tap: input sample i0 - half + 1, which is
      push i0 + 1. */
-  long long first = i0 + 1;
+  const float *x = rs->history + (size_t)(i0 + 1 - rs->base) * 2u;
   double l = 0.0, r = 0.0;
   for (int j = 0; j < taps; ++j) {
     double w = (double)a[j] + t * ((double)b[j] - (double)a[j]);
-    int slot = (int)((first + j) & (kJvResampleRing - 1));
-    l += w * rs->ring[0][slot];
-    r += w * rs->ring[1][slot];
+    l += w * x[2 * j];
+    r += w * x[2 * j + 1];
   }
-  *left = (float)l;
-  *right = (float)r;
-  rs->position += rs->ratio;
+  out[0] = (float)l;
+  out[1] = (float)r;
+}
+
+}  // namespace
+
+void jv_resampler_pull(struct JvResampler *rs, float *stereo, size_t frames)
+{
+  for (size_t k = 0; k < frames; ++k) {
+    float out[2];
+    resample_frame(rs, rs->position, out);
+    rs->position += rs->ratio;
+    stereo[k * 2u] += out[0];
+    stereo[k * 2u + 1u] += out[1];
+  }
 }
 
 }}  // namespace EmuSC::Xp
