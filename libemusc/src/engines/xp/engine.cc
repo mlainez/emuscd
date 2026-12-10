@@ -112,14 +112,12 @@ int32_t lfoPitchOffset(const struct xp_engine *engine,
      field's anchor, so the unit can be calibrated against a direct
      observable instead of a whole-song proxy. Off unless asked. */
   if (common) {
-    const char *scale = std::getenv("XP_COMMON_VIBRATO");
-    if (scale) {
-      double k = std::atof(scale);
-      if (k != 0.0)
-        cents += k * 47.0 / 317.0 * (double)common *
-          ((double)slot->component.lfo1.ramp.fade / 65535.0) *
-          ((double)slot->component.lfo1.output / 32767.0);
-    }
+    static const char *const scale = std::getenv("XP_COMMON_VIBRATO");
+    static const double k = scale ? std::atof(scale) : 0.0;
+    if (k != 0.0)
+      cents += k * 47.0 / 317.0 * (double)common *
+        ((double)slot->component.lfo1.ramp.fade / 65535.0) *
+        ((double)slot->component.lfo1.output / 32767.0);
   }
   /* The local oscillator's vibrato. Its field shares the matrix's units -
      both saturate at exactly 4032, which is `(127 * 127) >> 2` - so the

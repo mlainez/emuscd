@@ -469,7 +469,8 @@ bool tva_envelope_prepare(const struct xp_rom *rom, const struct xp_tone *tone,
     envelope->curve_words[stage] = curve_pack(curveEntry, finalScale);
     tva_curve_decode(envelope->curve_words[stage], envelope->curves + stage);
     uint16_t rate = be16(rom->bytes + profile->envelopeRateTable + (uint32_t)rateIndex * 2);
-    if (std::getenv("XP_TRACE_TVA"))
+    static const bool trace = std::getenv("XP_TRACE_TVA") != nullptr;
+    if (trace)
       std::fprintf(stderr, "  stage %u: rate_index %3u rate %5u key_scale %5u "
               "vel_scale %5u final_scale %5u\n",
               stage, rateIndex, rate, keyScale, velocityScale, finalScale);
