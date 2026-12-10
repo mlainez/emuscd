@@ -172,6 +172,9 @@ struct XpJv1080Voice {
   const int32_t *pcm;
   size_t pcm_count;
   double position;               /* fractional index into pcm */
+  /* The whole part `position` last had when it was read, which the next
+     read starts its search from. */
+  int32_t position_whole;
   double increment;              /* wave samples per output sample */
   double step_ceiling;           /* the most the read head may advance */
   double bend_ratio;             /* the bender's share, 1 at centre */

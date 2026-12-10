@@ -603,6 +603,38 @@ double wave_tap(const struct XpJv1080Voice *voice, size_t index, int offset,
   return (double)voice->pcm[(size_t)at];
 }
 
+/* The whole part of `x`, which is not negative and is far below 2^31,
+   found by comparison from the one `*hint` holds and left there. A read
+   head moves at most a few samples at a time, so the last whole part is
+   nearly always within reach; where it is not - a loop's wrap, a voice's
+   first sample - the conversion is made. A conversion costs an x87 unit
+   two switches of its rounding mode, and a build with no SSE2 does all
+   its double arithmetic there. */
+inline size_t whole_part_near(double x, int32_t *hint)
+{
+  const int reach = 4;
+  int32_t i = *hint;
+  double whole = (double)i;
+  if (x >= whole) {
+    for (int k = 0; k <= reach; ++k) {
+      if (x < whole + 1.0)
+        return (size_t)(*hint = i);
+      whole += 1.0;
+      ++i;
+    }
+  } else if (i >= reach) {
+    for (int k = 0; k < reach; ++k) {
+      whole -= 1.0;
+      --i;
+      if (x >= whole)
+        return (size_t)(*hint = i);
+    }
+  }
+  const size_t converted = (size_t)x;
+  *hint = (int32_t)converted;
+  return converted;
+}
+
 double amp_env_attack_shape(double done)
 {
   if (done <= 0.0)
@@ -610,8 +642,15 @@ double amp_env_attack_shape(double done)
   if (done >= 1.0)
     return 1.0;
   double u = done * 16.0;                /* the table is on sixteenths */
-  unsigned i = (unsigned)u;
-  double f = u - (double)i;
+  /* The sixteenth `u` is in, by comparison (see whole_part_near). */
+  unsigned i = 0u;
+  double whole = 0.0;
+  for (unsigned bit = 8u; bit; bit >>= 1)
+    if (u >= whole + (double)bit) {
+      whole += (double)bit;
+      i += bit;
+    }
+  double f = u - whole;
   double a = i == 0u ? 0.0 : kAmpEnvAttackShape[i - 1u];
   double b = i >= 15u ? 1.0 : kAmpEnvAttackShape[i];
   return a + (b - a) * f;
@@ -3120,7 +3159,8 @@ XP_VOICE_STAGE bool voice_wave(struct XpJv1080Voice *voice, double *out)
        cycle, not an index into `pcm`. Every one of the four taps goes
        through the same mapping, so the turn needs no special case: the
        interpolator reads across it exactly as it reads anywhere else. */
-    const size_t c0 = (size_t)voice->position;
+    const size_t c0 =
+      whole_part_near(voice->position, &voice->position_whole);
     frac = voice->position - (double)c0;
     const size_t first = voice->loop_first, last = voice->loop_last;
     const size_t span = last - first + 1u;
@@ -3153,7 +3193,7 @@ XP_VOICE_STAGE bool voice_wave(struct XpJv1080Voice *voice, double *out)
       vFwd = cycle_value(&c, cycle_wrap(i + 2, c.cycle));
     }
   } else {
-  size_t i0 = (size_t)voice->position;
+  size_t i0 = whole_part_near(voice->position, &voice->position_whole);
   /* The loop's last sample is a valid read head position - its partner
      for the interpolation is the loop's first sample - so only a head
      genuinely past it has run off the end. THE LOOP INCLUDES THAT LAST
