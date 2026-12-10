@@ -391,20 +391,48 @@ void CentsRatioTvfLaw::apply_sample_set(SVF &svf, std::array<float, 256> &dryBus
   const float stop  = _chipTarget / unity;
   const float span  = (float) (256 * _law.envTickPeriods);
 
-  for (int i = 0; i < 256; i++) {
-    float t = (_rampPos + i + 1) / span;
-    if (t > 1.0f)
-      t = 1.0f;
+  const float q1    = _q1;
+
+  // The coefficient at t of the way through the tick, t in (0, 1].
+  auto coefficient = [from, step, stop](float t) {
     float f1 = from + step * t;
     if (step > 0.0f)
       f1 = std::min(f1, stop);
     else if (step < 0.0f)
       f1 = std::max(f1, stop);
-    svf.set_coefficients(f1, _q1);
-    dryBus[i] = svf.process_sample(dryBus[i]);
+    return f1;
+  };
+
+  const int spanSamples = 256 * _law.envTickPeriods;
+  const int rampPos = _rampPos;
+  _rampPos += 256;
+
+  // A coefficient that is not moving, or a tick that has run its length,
+  // leaves one value for the whole block.
+  if (_rampStep == 0 || rampPos >= spanSamples) {
+    svf.set_coefficients(coefficient(1.0f), q1);
+    svf.process_block(dryBus.data(), 256);
+    return;
   }
 
-  _rampPos += 256;
+  // Scaling by the reciprocal of a power of two rounds as dividing by it does.
+  if ((spanSamples & (spanSamples - 1)) == 0) {
+    const float perSample = 1.0f / span;
+    svf.process_block(dryBus.data(), 256, [=](SVF &filter, int i) {
+      float t = (rampPos + i + 1) * perSample;
+      if (t > 1.0f)
+        t = 1.0f;
+      filter.set_coefficients(coefficient(t), q1);
+    });
+    return;
+  }
+
+  svf.process_block(dryBus.data(), 256, [=](SVF &filter, int i) {
+    float t = (rampPos + i + 1) / span;
+    if (t > 1.0f)
+      t = 1.0f;
+    filter.set_coefficients(coefficient(t), q1);
+  });
 }
 
 }}  // namespace EmuSC::Gp
