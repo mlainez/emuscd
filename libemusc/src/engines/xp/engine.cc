@@ -1579,11 +1579,16 @@ struct EngineSegment {
   /* The voices in the order the single-threaded loop visits them: the
      allocated slots ascending, then the stopping voices ascending. */
   unsigned slotCount;
+  unsigned voiceCount;
   uint8_t index[kSegmentVoices];
   struct VoiceBuses buses[kSegmentVoices];
   /* The frame each voice ran out at, or `frames` if it did not. */
   size_t end[kSegmentVoices];
   float gained[kSegmentVoices][XP_ENGINE_SEGMENT_FRAMES];
+  /* Where the segment's frames go. */
+  float *stereo, *send, *chorusSend, *delaySend;
+  /* The buses' running sums, a row each. */
+  float mix[5][XP_ENGINE_SEGMENT_FRAMES];
 };
 
 namespace {
@@ -1705,6 +1710,47 @@ void renderSegmentVoice(void *context, unsigned v)
                   segment->gained[v]);
 }
 
+/* The segment's voices summed into its buses, a voice at a time. Each
+   frame's sum takes the voices in their order, as the frame loop's does,
+   so it is the same sum. */
+void mixSegment(EngineSegment *segment)
+{
+  const size_t frames = segment->frames;
+  float *left = segment->mix[0], *right = segment->mix[1];
+  float *reverb = segment->mix[2], *chorus = segment->mix[3];
+  float *delay = segment->mix[4];
+  for (size_t f = 0; f < frames; ++f)
+    left[f] = right[f] = reverb[f] = chorus[f] = delay[f] = 0.0f;
+  for (unsigned v = 0; v < segment->voiceCount; ++v) {
+    const struct VoiceBuses buses = segment->buses[v];
+    const float *gained = segment->gained[v];
+    const size_t end = segment->end[v];
+    for (size_t f = 0; f < end; ++f)
+      left[f] += gained[f] * buses.left;
+    for (size_t f = 0; f < end; ++f)
+      right[f] += gained[f] * buses.right;
+    if (buses.reverb)
+      for (size_t f = 0; f < end; ++f)
+        reverb[f] += gained[f] * buses.reverbGain;
+    if (buses.delay)
+      for (size_t f = 0; f < end; ++f)
+        delay[f] += gained[f] * buses.delayGain;
+    if (buses.chorus)
+      for (size_t f = 0; f < end; ++f)
+        chorus[f] += gained[f] * buses.chorusGain;
+  }
+  for (size_t f = 0; f < frames; ++f) {
+    segment->stereo[f * 2] = left[f];
+    segment->stereo[f * 2 + 1] = right[f];
+  }
+  if (segment->send)
+    std::memcpy(segment->send, reverb, frames * sizeof(float));
+  if (segment->chorusSend)
+    std::memcpy(segment->chorusSend, chorus, frames * sizeof(float));
+  if (segment->delaySend)
+    std::memcpy(segment->delaySend, delay, frames * sizeof(float));
+}
+
 /* Each voice through a whole segment before the next voice, rather than
    every voice through one frame before the next frame: the same arithmetic
    in the same order per voice, with each voice's state kept in cache for
@@ -1761,6 +1807,7 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
                 segment->buses + count);
       ++count;
     }
+    segment->voiceCount = count;
     if (gliding)
       for (size_t f = 0; f < n; ++f)
         segment->staticGainProgress[f] =
@@ -1772,13 +1819,11 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
       for (unsigned v = 0; v < count; ++v)
         renderSegmentVoice(segment, v);
 
-    for (size_t f = 0; f < n; ++f) {
-      struct FrameMix mix = {};
-      for (unsigned v = 0; v < count; ++v)
-        if (f < segment->end[v])
-          mixVoice(&mix, segment->buses + v, segment->gained[v][f]);
-      storeFrame(&mix, stereo, send, chorusSend, delaySend, done + f);
-    }
+    segment->stereo = stereo + done * 2;
+    segment->send = send ? send + done : nullptr;
+    segment->chorusSend = chorusSend ? chorusSend + done : nullptr;
+    segment->delaySend = delaySend ? delaySend + done : nullptr;
+    mixSegment(segment);
     /* The voices that ran out, handed back in the order the frame loop
        below hands them back: by frame, and within a frame the slots before
        the stopping voices, each ascending. */
