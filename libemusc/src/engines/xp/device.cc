@@ -1550,23 +1550,35 @@ void device_render(Device *device, float *stereo, size_t frames)
      engine the renderer the early return tests for. */
   engine_render_with_send(&device->engine, stereo, device->send_bus,
                            device->chorus_bus, device->delay_bus, frames);
+  /* An effect that is at rest and is sent nothing is stepped past the
+     block instead of run (common/rest.h). What it would have added is a
+     zero in every frame, and the one thing leaving that out can change is
+     the sign of a zero in the mix - which the output stage at the end of
+     this function does not pass on, so the samples it emits are the same
+     bits either way. That holds only while that stage runs. */
+  const bool mayIdle = device->output.enabled;
   /* The delay runs before the reverb reads its bus, because it has its own
      send into the reverb and that send is recovered. */
-  if (device->delay.active)
+  if (device->delay.active &&
+      !(mayIdle && delay_idle(&device->delay, device->delay_bus, frames)))
     delay_process(&device->delay, device->delay_bus, stereo,
                    device->send_bus, frames);
   /* The chorus runs before the reverb reads its bus, because the chorus
      has its own send into the reverb; that send is received and held but
      not yet routed, so the two effects are still parallel here. */
-  if (device->chorus.active)
+  if (device->chorus.active &&
+      !(mayIdle && chorus_idle(&device->chorus, device->chorus_bus, frames)))
     chorus_process(&device->chorus, device->chorus_bus, stereo, frames);
-  if (device->reverb.active)
+  if (device->reverb.active &&
+      !(mayIdle && reverb_idle(&device->reverb, device->send_bus, frames)))
     reverb_process(&device->reverb, device->send_bus, stereo, frames);
-  eq_process(&device->eq, stereo, frames);
+  if (!(mayIdle && eq_idle(&device->eq, stereo, frames)))
+    eq_process(&device->eq, stereo, frames);
   /* Last: the output stage. Everything above this line is the digital
      machine; output.cc is the one place that carries behaviour we
      have measured but not derived. */
-  output_process(&device->output, stereo, frames);
+  if (!output_idle(&device->output, stereo, frames))
+    output_process(&device->output, stereo, frames);
 }
 
 }}  // namespace EmuSC::Xp

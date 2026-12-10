@@ -55,12 +55,54 @@ public:
   // puts the sidebands at exactly +-125.00 Hz of every partial, so a half
   // period is 4 ms - HALF this engine's control period, which is why the
   // multiplier is chosen per sample and not per block.
+  //
+  // Increments hands the per-sample increments out from a copy of the state,
+  // so a loop that takes a run of them keeps that state in registers:
+  // begin_increments(), next() once per sample, then end_increments() to
+  // commit what was taken.
+  class Increments
+  {
+  public:
+    inline float next(void) {
+      _current += _delta;
+      if (!_fxm)
+        return _current;
+      const float m = ((_fxmTick++ >> 7) & 1) ? _fxmLo : _fxmHi;
+      return _current * m;
+    }
+
+  private:
+    friend class Pitch;
+
+    float    _current;
+    float    _delta;
+    float    _fxmHi;
+    float    _fxmLo;
+    unsigned _fxmTick;
+    bool     _fxm;
+  };
+
+  inline Increments begin_increments(void) const {
+    Increments inc;
+    inc._current = _currentInc;
+    inc._delta   = _deltaInc;
+    inc._fxmHi   = _jvFxmHi;
+    inc._fxmLo   = _jvFxmLo;
+    inc._fxmTick = _jvFxmTick;
+    inc._fxm     = _jvFxm;
+    return inc;
+  }
+
+  inline void end_increments(const Increments &inc) {
+    _currentInc = inc._current;
+    _jvFxmTick  = inc._fxmTick;
+  }
+
   inline float get_phase_increment(void) {
-    _currentInc += _deltaInc;
-    if (!_jvFxm)
-      return _currentInc;
-    const float m = ((_jvFxmTick++ >> 7) & 1) ? _jvFxmLo : _jvFxmHi;
-    return _currentInc * m;
+    Increments inc = begin_increments();
+    const float increment = inc.next();
+    end_increments(inc);
+    return increment;
   }
 
   inline uint16_t get_sample_id(void) { return _sampleIndex; }

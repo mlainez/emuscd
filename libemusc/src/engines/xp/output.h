@@ -58,7 +58,11 @@ struct xp_output {
   unsigned sections;
   /* The DAC's zero-order hold. See output.cc for the measurement. */
   float hold[XP_OUTPUT_HOLD_TAPS];
-  float hold_z[2][XP_OUTPUT_HOLD_TAPS];
+  /* The hold's history, as left/right frames in a ring every frame of
+     which is stored twice, XP_OUTPUT_HOLD_TAPS apart: the newest frame is
+     at hold_pos, which walks down, and the frame t back is at hold_pos + t
+     with no wrap anywhere in the tap loop. */
+  float hold_z[2 * XP_OUTPUT_HOLD_TAPS][2];
   unsigned hold_taps;
   unsigned hold_pos;
   /* The DC blocker, which lived inline in xp_device.c until it was
@@ -94,6 +98,15 @@ namespace EmuSC { namespace Xp {
 void output_init(struct xp_output *out, double rate);
 void output_reset(struct xp_output *out);
 void output_process(struct xp_output *out, float *stereo, size_t frames);
+
+/* True when the stage is at rest and `stereo` is `frames` of zeros
+   (common/rest.h): the block is then set to what output_process() would
+   have made of it, +0 in every sample whatever the signs that came in,
+   the hold's position is stepped past it, and output_process() must not
+   be called for it. This is the stage that makes skipping the effects
+   upstream safe: its result does not depend on the sign of a zero in its
+   input or its state. False means nothing was done. */
+bool output_idle(struct xp_output *out, float *stereo, size_t frames);
 
 }}  // namespace EmuSC::Xp
 #endif

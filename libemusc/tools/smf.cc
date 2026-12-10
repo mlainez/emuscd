@@ -280,14 +280,38 @@ File load(const std::string &path) {
   return parse(data);
 }
 
+// num * rate / den rounded half up, in 64-bit integers alone: the product as
+// two words, then one quotient bit per step. Exact, so a target without a
+// 128-bit integer places every event on the sample one with it does, and no
+// result depends on the precision the x87 is set to.
+uint64_t to_sample_portable(uint64_t num, uint64_t den, uint64_t rate) {
+  const uint64_t a0 = num & 0xffffffffu, a1 = num >> 32;
+  const uint64_t b0 = rate & 0xffffffffu, b1 = rate >> 32;
+  const uint64_t mid = a1 * b0 + ((a0 * b0) >> 32);
+  const uint64_t mid2 = a0 * b1 + (mid & 0xffffffffu);
+  const uint64_t hi = a1 * b1 + (mid >> 32) + (mid2 >> 32);
+  const uint64_t lo = (mid2 << 32) | ((a0 * b0) & 0xffffffffu);
+
+  uint64_t quotient = 0, remainder = 0;
+  for (int bit = 127; bit >= 0; bit--) {
+    const bool carry = (remainder >> 63) != 0;
+    const uint64_t word = bit >= 64 ? hi : lo;
+    remainder = (remainder << 1) | ((word >> (bit & 63)) & 1u);
+    if (carry || remainder >= den) {
+      remainder -= den;
+      if (bit < 64) quotient |= UINT64_C(1) << bit;
+    }
+  }
+  return quotient + (remainder >= den - remainder ? 1 : 0);
+}
+
 uint64_t to_sample(uint64_t num, uint64_t den, uint64_t rate) {
 #ifdef __SIZEOF_INT128__
   unsigned __int128 n = static_cast<unsigned __int128>(num) * rate;
   unsigned __int128 d = den;
   return static_cast<uint64_t>((2 * n + d) / (2 * d));   // round half up
 #else
-  long double s = static_cast<long double>(num) * rate / den;
-  return static_cast<uint64_t>(s + 0.5L);
+  return to_sample_portable(num, den, rate);
 #endif
 }
 

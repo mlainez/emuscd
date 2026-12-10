@@ -51,11 +51,15 @@ private:
   // the Sound Canvas one here would corrupt them. Empty for every other
   // device.
   std::vector<std::vector<uint8_t>> _rawChips;
+  // The files they are read from, kept so that raw_chips() can read them
+  // again after release_raw_chips().
+  std::vector<std::string> _rawChipPaths;
+  void _read_raw_chips(void);
 
-  uint32_t _unscramble_address(uint32_t address,
-                               enum ControlRom::SynthGen synthGen);
-  int8_t   _unscramble_data(int8_t byte,
-                            enum ControlRom::SynthGen synthGen);
+  // The bit permutations a Sound Canvas wave ROM's addresses and data are
+  // scrambled with.
+  static uint32_t _permute_address(uint32_t address);
+  static int8_t   _permute_data(int8_t byte);
 
   uint32_t _find_samples_rom_address(uint32_t address,
                                      const WaveAddressing &wave);
@@ -70,8 +74,13 @@ public:
 
   inline struct Samples& samples(uint16_t ss) { return _sampleSets[ss]; }
 
-  inline const std::vector<std::vector<uint8_t>> &raw_chips(void) const
-  { return _rawChips; }
+  // An XP-family device's wave chips, read from their files again if they
+  // have been released; throws a std::string, as the constructor does, when
+  // a file can no longer be opened.
+  const std::vector<std::vector<uint8_t>> &raw_chips(void);
+  // Frees the bytes raw_chips() returns. An engine that has descrambled them
+  // into its own copy calls this, so the chips are not held twice.
+  void release_raw_chips(void);
 
   std::string version(void) { return _version; }
   std::string date(void) { return _date; }

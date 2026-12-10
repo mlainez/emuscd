@@ -2,6 +2,14 @@ cmake_minimum_required(VERSION 3.8...3.30)
 
 configure_file(config.h.in config.h)
 
+# The tests and probes here compile engine sources themselves, and do so in
+# the libraries' own dialect: GCC's GNU dialects keep x87 doubles at full
+# width across assignments (-fexcess-precision=fast), so on 32-bit x86 a
+# copy built as gnu++17 computes other values than the library it tests.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 # Only worker_pool.cc reads EMUSC_RENDER_THREADS, and the pool's class layout
 # does not depend on it, so it is set on that one file rather than carried by
 # every target that compiles it. Every target this directory builds links the
@@ -135,6 +143,7 @@ set(EMUSC_SOURCES
   engines/xp/wave.h
   engines/xp/wave_cache.cc
   engines/xp/wave_cache.h
+  engines/xp/common/rest.h
   engines/xp/common/worker_pool.cc
   engines/xp/common/worker_pool.h)
 
@@ -289,7 +298,10 @@ if(BUILD_TESTING)
   xp_test(xp_delay_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/delay.cc engines/xp/reverb.cc engines/xp/rom.cc)
   xp_test(xp_eq_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/eq.cc engines/xp/rom.cc)
   xp_test(xp_output_test engines/xp/output.cc)
+  xp_test(xp_rest_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/chorus.cc engines/xp/delay.cc engines/xp/eq.cc engines/xp/output.cc engines/xp/reverb.cc engines/xp/rom.cc)
   xp_test(xp_worker_pool_test engines/xp/common/worker_pool.cc)
+  xp_test(xp_jv1080_resample_test engines/xp/devices/jv1080_resample.cc
+    engines/xp/common/worker_pool.cc)
 
   add_executable(gp_random_test ../tests/gp_random_test.cc engines/gp/random.cc)
   target_include_directories(gp_random_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -299,6 +311,15 @@ if(BUILD_TESTING)
     target_compile_options(gp_random_test PRIVATE -UNDEBUG)
   endif()
   add_test(NAME gp_random_test COMMAND gp_random_test)
+
+  add_executable(gp_slew_test ../tests/gp_slew_test.cc)
+  target_include_directories(gp_slew_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MSVC)
+    target_compile_options(gp_slew_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(gp_slew_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME gp_slew_test COMMAND gp_slew_test)
 
   # The filter laws take their tables, profile data and part parameters as
   # arguments, so the test builds them itself and needs no ROM.
@@ -356,6 +377,7 @@ if(BUILD_TESTING)
   # reports skipped rather than passing while checking only the layout.
   # The path is read from SC88_CONTROL_ROM by the test itself, at run time.
   set_property(TEST xp_tva_test PROPERTY SKIP_RETURN_CODE 77)
+  xp_test(xp_tva_block_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/tva.cc engines/xp/rom.cc)
   # The four that build a voice share one source list, so a new module is
   # wired in once instead of four times.
   xp_test(xp_rom_test ${XP_VOICE_SOURCES})
@@ -470,4 +492,18 @@ if(BUILD_TESTING)
   set_target_properties(synth_mode_lock_test PROPERTIES CXX_EXTENSIONS OFF)
   add_test(NAME synth_mode_lock_test COMMAND synth_mode_lock_test)
   set_property(TEST synth_mode_lock_test PROPERTY SKIP_RETURN_CODE 77)
+
+  # What a host may do to a Synth without changing its output. Runs on every
+  # device whose ROMs are given.
+  add_executable(synth_host_render_test ../tests/synth_host_render_test.cc)
+  target_include_directories(synth_host_render_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(synth_host_render_test PRIVATE emusc_static)
+  if(MSVC)
+    target_compile_options(synth_host_render_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(synth_host_render_test PRIVATE -UNDEBUG)
+  endif()
+  set_target_properties(synth_host_render_test PROPERTIES CXX_EXTENSIONS OFF)
+  add_test(NAME synth_host_render_test COMMAND synth_host_render_test)
+  set_property(TEST synth_host_render_test PROPERTY SKIP_RETURN_CODE 77)
 endif()

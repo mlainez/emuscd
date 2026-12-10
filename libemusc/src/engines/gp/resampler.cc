@@ -75,7 +75,9 @@ bool Resampler::get_next_sample(float &outL, float &outR)
   if (_readPos + HALF >= static_cast<double>(_writeCount))
     return false;
 
-  int i = static_cast<int>(std::floor(_readPos));
+  // The read position starts at HALF and only advances, so truncating it is
+  // taking its floor.
+  int i = static_cast<int>(_readPos);
   double frac = _readPos - i;
 
   // Polyphase row selection with linear interpolation between rows

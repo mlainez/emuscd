@@ -145,6 +145,52 @@ struct SlewCalc {
     return volmul;
   }
 
+  // n consecutive ticks at one mode, the multipliers written to volmul. The
+  // result, the level and the counter are those of n calls to tick() with
+  // active set.
+  inline void tick_block(uint16_t adjust, uint16_t &levelRef, int e,
+                         int *volmul, int n)
+  {
+    const int speed = adjust & 0xff;
+
+    // Exponential with the dither taken from the counter's low nibble and a
+    // write on every tick: tick()'s arithmetic for that case, with the mode
+    // decoded once.
+    if ((speed & 0xf0) == 0xb0) {
+      static constexpr uint8_t rev4[16] =
+        { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
+      const int target11 = ((adjust >> 8) & 0xff) << 11;
+      const int shift = (10 - (speed & 15)) & 15;
+      int level = levelRef & 0x7fff;
+      uint32_t t = tv;
+
+      for (int i = 0; i < n; i++) {
+        int sum1 = target11 - (level << 4);
+        sum1 = (sum1 << 12) >> 12;
+        const int sum2 = target11 + rev4[t & 15] + ((sum1 >> shift) - sum1);
+        level = (sum2 >> 4) & 0x7fff;
+        volmul[i] = (sum2 >> 4) & 0x7ffe;
+        t = (t - 1) & 0x3fff;
+      }
+
+      levelRef = (uint16_t) level;
+      tv = t;
+      return;
+    }
+
+    for (int i = 0; i < n; i++)
+      volmul[i] = tick(adjust, levelRef, e);
+  }
+
+  // The counter bits tick() reads at this mode's speed. Two runs of ticks from
+  // the same level whose counters agree under this mask give the same
+  // multipliers and end on the same level.
+  static inline uint32_t counter_mask(uint16_t adjust)
+  {
+    const int speed = adjust & 0xff;
+    return ((speed & 0x80) == 0 || (speed & 0x40) == 0) ? 0xf : 0xfff;
+  }
+
   // |delta| < 0x10 => no slew, just use the new value directly
   static inline void set_level_direct(uint16_t &levelRef, uint16_t levelEC)
   {

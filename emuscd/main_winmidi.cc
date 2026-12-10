@@ -27,7 +27,8 @@
 #include "../libemusc/src/synth.h"
 #include "../libemusc/src/control_rom.h"
 #include "../libemusc/src/wave_rom.h"
-#include "../libemusc/tools/mxcsr_ftz.h"
+#include "../libemusc/tools/flush_to_zero.h"
+#include "../libemusc/tools/x87_precision.h"
 #include "../libemusc/tools/win_realtime.h"
 #include "../libemusc/src/simple_mutex.h"
 
@@ -70,6 +71,11 @@ const char *USAGE =
 "                        then sounds that much later. The right value depends\n"
 "                        on the machine - CPU, sound driver, what else runs -\n"
 "                        so find the lowest that plays cleanly on yours.\n"
+"  --max-voices N       Cap simultaneous voices below the device's own\n"
+"                        polyphony (24 SC-55, 28 SC-55mkII/JV-880, 64\n"
+"                        SC-88/JV-1080), trading polyphony for headroom on\n"
+"                        a machine too slow to sustain the device's worst\n"
+"                        case (default: the device's own)\n"
 "  --gain-db DB         Output gain in dB, linear multiplier 10^(DB/20)\n"
 "                        applied to the final samples (default: 0, no\n"
 "                        change - a listening-convenience knob only)\n"
@@ -126,9 +132,10 @@ class WinMidiDaemon {
 public:
   WinMidiDaemon(const std::string &dev, const std::string &romDir,
                 const std::string &midiIn, int waveOutId, unsigned rate, unsigned block,
-                unsigned latencyMs, double gainDb, AudioApi api,
-                int dsoundOutId, ResetMode resetMode)
-      : _sampleRate(rate), _blockFrames(block), _romDir(romDir),
+                unsigned latencyMs, unsigned maxVoices, double gainDb,
+                AudioApi api, int dsoundOutId, ResetMode resetMode)
+      : _sampleRate(rate), _blockFrames(block), _maxVoices(maxVoices),
+        _romDir(romDir),
         _resetMode(resetMode), _gainLin(gain_db_to_linear(gainDb)) {
     InitializeCriticalSection(&_midiLock);
     InitializeCriticalSection(&_sysexLock);
@@ -185,6 +192,7 @@ public:
     std::unique_ptr<EmuSC::Synth> new_synth(
       new EmuSC::Synth(*new_ctrl, *new_wave));
     new_synth->set_audio_format(_sampleRate, 2);
+    if (_maxVoices) new_synth->set_max_voices(_maxVoices);
     const PowerOnState state = power_on(*new_synth, _resetMode);
 
     // Only the main loop (run()) ever touches _synth after construction, on
@@ -346,6 +354,9 @@ private:
 
   void render_frames(int16_t *dst, unsigned frames) {
     const Clock::time_point start = Clock::now();
+    // DirectSound and the drivers under it run on this thread between
+    // blocks and may leave the x87 control word changed.
+    set_x87_double_precision();
     if (_rendered.size() < frames * 2) _rendered.resize(frames * 2);
     if (_synth)
       _synth->get_next_frames(_rendered.data(), frames);
@@ -485,6 +496,7 @@ private:
   static const DWORD SYSEX_BUFFER_SIZE = 4096;
 
   unsigned _sampleRate, _blockFrames;
+  unsigned _maxVoices;   // 0: the device's own polyphony
   std::string _romDir;
   ResetMode _resetMode;
   float _gainLin = 1.0f;
@@ -518,6 +530,7 @@ private:
 
 int main(int argc, char **argv) {
   set_flush_denormals_to_zero();
+  set_x87_double_precision();
 
   std::string device = "sc88";
   std::string romDir;
@@ -528,6 +541,7 @@ int main(int argc, char **argv) {
   unsigned rate = 48000;
   unsigned block = 256;
   unsigned latency = 20;
+  unsigned maxVoices = 0;
   double gainDb = 0.0;
   ResetMode resetMode = ResetMode::None;
 
@@ -559,6 +573,13 @@ int main(int argc, char **argv) {
     else if (a == "--rate")          rate = static_cast<unsigned>(std::stoul(need("--rate")));
     else if (a == "--block")         block = static_cast<unsigned>(std::stoul(need("--block")));
     else if (a == "--latency")       latency = static_cast<unsigned>(std::stoul(need("--latency")));
+    else if (a == "--max-voices") {
+      maxVoices = static_cast<unsigned>(std::stoul(need("--max-voices")));
+      if (maxVoices < 1) {
+        std::fprintf(stderr, "emusc-winmidi: --max-voices must be >= 1\n");
+        return 1;
+      }
+    }
     else if (a == "--gain-db")       gainDb = std::stod(need("--gain-db"));
     else if (a == "--reset") {
       if (!parse_reset_mode(need("--reset"), resetMode)) {
@@ -588,8 +609,8 @@ int main(int argc, char **argv) {
 
   if (romDir.empty()) romDir = default_rom_dir();
 
-  WinMidiDaemon daemon(device, romDir, midiIn, waveOutId, rate, block, latency, gainDb,
-                       audioApi, dsoundOutId, resetMode);
+  WinMidiDaemon daemon(device, romDir, midiIn, waveOutId, rate, block, latency, maxVoices,
+                       gainDb, audioApi, dsoundOutId, resetMode);
   daemon.run();
   return 0;
 }

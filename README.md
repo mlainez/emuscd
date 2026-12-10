@@ -218,6 +218,11 @@ Each produces `emusc-render` and `emuscd` for that architecture, statically
 linked against libgcc/libstdc++ like the native build; `emuscd` still links
 ALSA dynamically, against that architecture's own `libasound.so`.
 
+The 32-bit x86 build is compiled like the 32-bit Windows build (see "32-bit
+builds floor" below): Pentium III, Athlon XP/Duron or later, floats on SSE1,
+doubles on the x87 rounded to 53 bits by its precision control. It renders the
+same bytes as the x86-64 build, in 16-bit and float output alike.
+
 ### Windows binaries (cross-compiled from Linux)
 
 **64-bit:**
@@ -256,6 +261,25 @@ emusc-winmidi --device sc55mkii --midi-in "loopMIDI Port"
 
 `emusc-winmidi --help` covers `--wave-out`, `--rate`, `--block` and `--latency`,
 which parallel emuscd's own `--pcm`/`--rate`/`--block`/`--latency`.
+
+### Profile-guided optimization (optional)
+
+A GCC build can be optimized against a profile of the engine actually
+rendering, with `-DEMUSC_PGO`. It takes three steps on one build directory,
+and ROMs and MIDI files to train on, so no packaged build uses it:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DEMUSC_PGO=generate
+cmake --build build
+cmake/pgo-train.sh build /path/to/roms sc88=dense.mid jv1080=other.mid sc55=third.mid
+cmake -B build -DEMUSC_PGO=use
+cmake --build build
+```
+
+Train every device the build will play, on dense songs; a device with no
+profile is compiled as usual. For a cross build set `PGO_RUNNER` (`wine`,
+`qemu-arm -L /usr/arm-linux-gnueabihf`, ...). Rendered output is byte-identical
+with and without it.
 
 ### Nightly builds
 
@@ -298,6 +322,8 @@ This project's own C/C++ code is compiled with `-march=pentium3 -mtune=generic`,
 
 Getting the performance benefit of SSE1 for this DSP-heavy code requires `-mfpmath=sse` in addition to `-march`: GCC does not switch scalar float/double arithmetic off the x87 FPU just because the target ISA supports SSE. Switching to SSE math is not purely a compile-time detail, though - x87 evaluates intermediate results at 80-bit extended precision while SSE uses strict 64-bit doubles, and these round differently. Measured directly by rendering the same MIDI files through x87-only and SSE-math builds and diffing every 16-bit PCM sample: **0.002%-0.055% of samples differ across SC-55/SC-88/JV-880, always by exactly ±1 out of 32768 full scale (about -96 dBFS)** - the same order of magnitude as ordinary dither noise, and confirmed inaudible. The build also enables `-O3 -pipe` and the value-preserving subset of `-ffast-math` (`-fno-math-errno -fno-trapping-math -fno-signaling-nans`, which skip errno/exception bookkeeping without permitting reassociation or precision-lowering); the full `-ffast-math` bundle is deliberately not used, since this project measures its arithmetic against the real hardware's own precision and relies on byte-exact reproducibility to verify it.
 
+SSE1 has no double-precision arithmetic, so with `-mfpmath=sse` the engine's doubles are still computed on the x87, where GCC by default stores and reloads every intermediate to round it to a double. The 32-bit Windows and Linux builds trade that for the x87's own precision control: the tools set it to 53 bits when they start and before each block they render, the build is compiled with `-fexcess-precision=fast`, and only the C library's transcendental functions run at the x87's full precision. Measured under Wine on the 32-bit Windows build, rendering then takes 19% (SC-55), 29% (JV-880), 27% (SC-88) and 55% (JV-1080) less CPU time. The SC-55, SC-55mkII, JV-880 and SC-88 render the same bytes with it as without; the JV-1080 does not quite - two of its three demo songs differ by one 16-bit step, in 158 of 9.2 million samples and 51 of 10.8 million - so the JV-1080's 32-bit Windows output is its own reference. `-DEMUSC_X87_DOUBLE_PRECISION=OFF` builds either without it.
+
 From a Windows version perspective, DLL dependency analysis shows that `msvcrt.dll` (required by these binaries) was not part of Windows 95's original release but was included as a base OS component from Windows 98 onwards. The floor is **Windows 98** for these reasons.
 
 ### Estimated realtime capability on retro hardware
@@ -335,9 +361,14 @@ against the objects the build produces by `cmake/check-baseline.sh`:
   particular Cortex implementation. Advanced SIMD is mandatory in ARMv8-A and
   the compiler is free to use it; nothing beyond ARMv8.0 is, so no LSE
   atomics, CRC32, crypto, dot product or SVE. Unlike ARM32 this baseline does
-  have a fused multiply-add and the compiler contracts with it, so the two ARM
-  builds do not produce bit-identical output to each other - ARM32's matches
-  the x86-64 build's, ARM64's does not.
+  have a fused multiply-add, but the project compiles with
+  `-ffp-contract=off` everywhere, so both ARM builds render the same bytes as
+  the x86-64 build.
+
+The host tools run with flush-to-zero on both, as on x86: a result too small
+for a normal float or double becomes zero rather than a denormal, so decaying
+effect tails reach exact zero and the SC-88's effects stop computing once the
+music has stopped.
 
 Both builds also use `-O3 -pipe` and the same value-preserving subset of
 `-ffast-math` as the Windows build (`-fno-math-errno -fno-trapping-math
@@ -498,6 +529,8 @@ Common options:
                       this thread on the first, the pool's from the last
                       down, so a core kept out of scheduling (isolcpus)
                       still gets one. Without --threads, one per CPU listed
+  --max-voices N      Cap simultaneous voices below the device's own
+                      polyphony, for a host too slow for its worst case
   --stats             Every 5 s on stderr: render time per block as a
                       share of its playing time (avg, p99, max)
   --help              Show full help
@@ -511,6 +544,13 @@ aconnect 24:0 'emuscd':0             # Connect a sequencer port to emuscd
 emuscd --midi-in "Your Keyboard"     # ...or have emuscd connect it at startup
 aplaymidi -p 'emuscd' song.mid       # Play a MIDI file
 ```
+
+On a slow host, `--rate 32000` is the cheapest setting where the sound card
+accepts it: rendering takes about 30% less CPU time than at 48 kHz on the
+SC-88, 14% less on the JV-1080 and 7-10% less on the SC-55, SC-55mkII and
+JV-880. If the card does not accept 32 kHz, ALSA's plug layer converts the
+rate itself, usually with a plainer resampler than the emulator's own, so keep
+the default there.
 
 For detailed configuration and advanced options, see the
 [Linux section](emuscd/README.md#linux-emuscd) of `emuscd/README.md`.
@@ -551,6 +591,8 @@ Common options:
   --rate HZ            Audio sample rate (default: 48000)
   --block N            Audio frames per wave buffer (default: 256)
   --latency MS         Requested output buffer size in ms (default: 20)
+  --max-voices N       Cap simultaneous voices below the device's own
+                       polyphony, for a machine too slow for its worst case
   --help               Show full help
 ```
 

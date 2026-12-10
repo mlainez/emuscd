@@ -3,6 +3,7 @@
 #define EMUSC_XP_DELAY_H
 
 #include "rom.h"
+#include "common/rest.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -60,6 +61,8 @@ struct xp_delay {
   float pre_fb, pre_in, pre_state;
   uint8_t reverb_send;
   bool active;
+  /* See common/rest.h. Kept by delay_idle(); delay_process() ends it. */
+  struct xp_rest rest;
 };
 
 #ifdef __cplusplus
@@ -91,6 +94,16 @@ bool delay_set_params(const struct xp_rom *rom, struct xp_delay *dl,
  * accumulates its own reverb send into `toReverb` when that is given. */
 void delay_process(struct xp_delay *dl, const float *send, float *stereo,
                     float *toReverb, size_t frames);
+
+/* True when the delay is at rest and `send` is `frames` of zeros
+   (common/rest.h): the line position is then stepped past the block and
+   delay_process() must not be called for it. What that call would have
+   added to the mix and to the reverb's send is a zero in every frame, so a
+   caller may use this only where the sign of a zero in either cannot
+   reach its output. False means nothing was done and the block is
+   delay_process()'s. Anything that writes the delay's state other than
+   through this file's functions has to clear `rest` as well. */
+bool delay_idle(struct xp_delay *dl, const float *send, size_t frames);
 
 }}  // namespace EmuSC::Xp
 #endif

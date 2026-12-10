@@ -45,7 +45,7 @@ namespace {
    recovered law. The slope converges to 0.391 dB per step at the top and
    steepens to 0.96 dB per step at value 8, so it is neither the square law
    nor a constant-dB table. */
-const struct { uint8_t value; double db; } kAmpEnvLevelTable[] = {
+constexpr struct { uint8_t value; double db; } kAmpEnvLevelTable[] = {
   {   8u, -56.65 }, {  16u, -48.98 }, {  24u, -43.60 }, {  32u, -39.24 },
   {  48u, -31.71 }, {  64u, -24.93 }, {  80u, -18.47 }, {  96u, -12.13 },
   { 112u,  -5.86 }, { 127u,   0.00 },
@@ -125,38 +125,95 @@ double pan_difference_asymmetric(double offset)
   return offset < 0.0 ? -m : m;
 }
 
-/* interpolate_points over the level table, read in place: this runs once
-   per sample per voice inside an envelope segment. */
-double amp_env_level_db(double units)
+constexpr unsigned kAmpEnvLevelCount =
+  (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
+
+/* One over the width of the table's interval ending at each entry, where
+   that is a power of two and so multiplying by it is the division; zero
+   where it is not (the last interval is 15 wide) and at the first entry,
+   which ends no interval. */
+constexpr double kAmpEnvLevelSpanInverse[] = {
+  0.0, 0.125, 0.125, 0.125, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0,
+};
+
+constexpr bool amp_env_span_inverses_exact()
 {
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  if (units <= (double)kAmpEnvLevelTable[0].value)
-    return kAmpEnvLevelTable[0].db;
-  for (unsigned i = 1; i < count; ++i) {
-    const double x1 = kAmpEnvLevelTable[i].value;
-    if (units <= x1) {
-      const double x0 = kAmpEnvLevelTable[i - 1].value;
-      const double y0 = kAmpEnvLevelTable[i - 1].db;
-      const double t = (units - x0) / (x1 - x0);
-      return y0 + t * (kAmpEnvLevelTable[i].db - y0);
-    }
+  for (unsigned i = 1; i < kAmpEnvLevelCount; ++i) {
+    const int span =
+      kAmpEnvLevelTable[i].value - kAmpEnvLevelTable[i - 1u].value;
+    const bool powerOfTwo = span > 0 && !(span & (span - 1));
+    if (powerOfTwo ? kAmpEnvLevelSpanInverse[i] * span != 1.0
+                   : kAmpEnvLevelSpanInverse[i] != 0.0)
+      return false;
   }
-  return kAmpEnvLevelTable[count - 1].db;
+  return kAmpEnvLevelSpanInverse[0] == 0.0;
+}
+static_assert(sizeof kAmpEnvLevelSpanInverse /
+                sizeof kAmpEnvLevelSpanInverse[0] == kAmpEnvLevelCount &&
+              amp_env_span_inverses_exact(),
+              "one exact inverse per power-of-two interval of the table");
+
+/* Which interval of the level table `units` falls in: i for
+   (value[i-1], value[i]], 0 at or below the first entry and the table's
+   count above the last. */
+unsigned amp_env_level_interval(double units)
+{
+  if (units <= (double)kAmpEnvLevelTable[0].value)
+    return 0u;
+  for (unsigned i = 1; i < kAmpEnvLevelCount; ++i)
+    if (units <= (double)kAmpEnvLevelTable[i].value)
+      return i;
+  return kAmpEnvLevelCount;
+}
+
+/* amp_env_level_interval, trying the interval `*hint` names before the
+   search and leaving the answer there: a segment's level moves through
+   one interval for many samples in a row. */
+inline unsigned amp_env_level_interval_near(double units, unsigned *hint)
+{
+  const unsigned i = *hint;
+  if (i >= 1u && i < kAmpEnvLevelCount &&
+      units > (double)kAmpEnvLevelTable[i - 1u].value &&
+      units <= (double)kAmpEnvLevelTable[i].value)
+    return i;
+  return *hint = amp_env_level_interval(units);
+}
+
+/* interpolate_points over the level table, read in place and inside the
+   interval the caller has already found: this runs once per sample per
+   voice inside an envelope segment. */
+inline double amp_env_level_db(unsigned interval, double units)
+{
+  if (interval == 0u)
+    return kAmpEnvLevelTable[0].db;
+  if (interval >= kAmpEnvLevelCount)
+    return kAmpEnvLevelTable[kAmpEnvLevelCount - 1u].db;
+  const double x0 = kAmpEnvLevelTable[interval - 1u].value;
+  const double y0 = kAmpEnvLevelTable[interval - 1u].db;
+  const double inverse = kAmpEnvLevelSpanInverse[interval];
+  const double t = inverse != 0.0
+    ? (units - x0) * inverse
+    : (units - x0) / ((double)kAmpEnvLevelTable[interval].value - x0);
+  return y0 + t * (kAmpEnvLevelTable[interval].db - y0);
 }
 
 /* A level in the record's own 0-127 units as linear amplitude, through
    the level table, for any point between two values. Below the table's
    first entry, 8, the amplitude is taken as linear down to zero: that
-   stretch is not measured. */
-double amp_env_units_amplitude(double units)
+   stretch is not measured. `interval` is the one `units` falls in. */
+inline double amp_env_units_amplitude(unsigned interval, double units)
 {
   if (units <= 0.0)
     return 0.0;
   const double first = kAmpEnvLevelTable[0].value;
   if (units < first)
     return std::pow(10.0, kAmpEnvLevelTable[0].db / 20.0) * units / first;
-  return std::pow(10.0, amp_env_level_db(units) / 20.0);
+  return std::pow(10.0, amp_env_level_db(interval, units) / 20.0);
+}
+
+double amp_env_units_amplitude(double units)
+{
+  return amp_env_units_amplitude(amp_env_level_interval(units), units);
 }
 
 #ifdef EMUSC_LEGACY_DSP_FAST
@@ -164,39 +221,25 @@ double amp_env_units_amplitude(double units)
    own 32 kHz. */
 const unsigned kEnvelopeResyncSamples = 32u;
 
-/* Which interval of the level table `units` falls in: i for
-   (value[i-1], value[i]], 0 at or below the first entry and the table's
-   count above the last. Inside one interval the level is linear in dB, so
-   a segment moving linearly in units moves by one ratio per sample. */
-unsigned amp_env_level_interval(double units)
-{
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  if (units <= (double)kAmpEnvLevelTable[0].value)
-    return 0u;
-  for (unsigned i = 1; i < count; ++i)
-    if (units <= (double)kAmpEnvLevelTable[i].value)
-      return i;
-  return count;
-}
-
 /* amp_env_units_amplitude for a voice in a moving segment: the exact read
    once per kEnvelopeResyncSamples and whenever the interval changes, and
-   in between the last read scaled by the segment's constant ratio. `step`
-   is the segment's change in units per sample. Below the table and above
-   it there is no pow() to remove, and those reads stay exact. */
+   in between the last read scaled by the segment's constant ratio: inside
+   one interval the level is linear in dB, so a segment moving linearly in
+   units moves by one ratio per sample. `step` is the segment's change in
+   units per sample. Below the table and above it there is no pow() to
+   remove, and those reads stay exact. */
 double amp_env_units_amplitude_carried(struct XpJv1080Voice *voice,
                                        double units, double step)
 {
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  const unsigned interval = amp_env_level_interval(units);
+  const unsigned count = kAmpEnvLevelCount;
+  const unsigned interval =
+    amp_env_level_interval_near(units, &voice->envelope_interval);
   if (voice->envelope_ratio_valid && voice->envelope_ratio_countdown &&
       interval == voice->envelope_ratio_interval) {
     --voice->envelope_ratio_countdown;
     return voice->envelope_units_amplitude * voice->envelope_ratio;
   }
-  const double amplitude = amp_env_units_amplitude(units);
+  const double amplitude = amp_env_units_amplitude(interval, units);
   if (interval == 0u || interval >= count) {
     voice->envelope_ratio_valid = false;
     return amplitude;
@@ -560,6 +603,38 @@ double wave_tap(const struct XpJv1080Voice *voice, size_t index, int offset,
   return (double)voice->pcm[(size_t)at];
 }
 
+/* The whole part of `x`, which is not negative and is far below 2^31,
+   found by comparison from the one `*hint` holds and left there. A read
+   head moves at most a few samples at a time, so the last whole part is
+   nearly always within reach; where it is not - a loop's wrap, a voice's
+   first sample - the conversion is made. A conversion costs an x87 unit
+   two switches of its rounding mode, and a build with no SSE2 does all
+   its double arithmetic there. */
+inline size_t whole_part_near(double x, int32_t *hint)
+{
+  const int reach = 4;
+  int32_t i = *hint;
+  double whole = (double)i;
+  if (x >= whole) {
+    for (int k = 0; k <= reach; ++k) {
+      if (x < whole + 1.0)
+        return (size_t)(*hint = i);
+      whole += 1.0;
+      ++i;
+    }
+  } else if (i >= reach) {
+    for (int k = 0; k < reach; ++k) {
+      whole -= 1.0;
+      --i;
+      if (x >= whole)
+        return (size_t)(*hint = i);
+    }
+  }
+  const size_t converted = (size_t)x;
+  *hint = (int32_t)converted;
+  return converted;
+}
+
 double amp_env_attack_shape(double done)
 {
   if (done <= 0.0)
@@ -567,8 +642,15 @@ double amp_env_attack_shape(double done)
   if (done >= 1.0)
     return 1.0;
   double u = done * 16.0;                /* the table is on sixteenths */
-  unsigned i = (unsigned)u;
-  double f = u - (double)i;
+  /* The sixteenth `u` is in, by comparison (see whole_part_near). */
+  unsigned i = 0u;
+  double whole = 0.0;
+  for (unsigned bit = 8u; bit; bit >>= 1)
+    if (u >= whole + (double)bit) {
+      whole += (double)bit;
+      i += bit;
+    }
+  double f = u - whole;
   double a = i == 0u ? 0.0 : kAmpEnvAttackShape[i - 1u];
   double b = i >= 15u ? 1.0 : kAmpEnvAttackShape[i];
   return a + (b - a) * f;
@@ -2956,45 +3038,52 @@ void jv1080_voice_release(struct XpJv1080Voice *voice)
 
 namespace {
 
+/* The per-sample stages below are compiled into the loops that run them:
+   left as calls they pass the voice through memory once per stage per
+   sample. */
+#if defined(__GNUC__)
+#define XP_VOICE_STAGE inline __attribute__((always_inline))
+#else
+#define XP_VOICE_STAGE inline
+#endif
+
 /* One sample of a voice, in the stages the structure types route between:
    the control blocks, the wave generator, the amplitude envelope, the TVA's
    gain, the TVF and the read head's advance. jv1080_voice_render runs them
-   in this order; a structured pair runs the two voices' stages in its own. */
-void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
+   in this order; a structured pair runs the two voices' stages in its own.
+
+   The control blocks are in three parts, so that a loop can run every
+   sample up to the next block without asking again: controls_update does
+   whatever falls due on this sample, controls_clear counts the samples
+   from this one on which nothing more falls due, and controls_elapse
+   moves the countdowns past samples that have been rendered. */
+void controls_update(struct XpJv1080Voice *voice, bool sweeping,
+                     bool lfoFilter)
 {
   /* The LFOs, once per control block as the filter envelope is
      (`M-074`). */
-  if (voice->lfo_active) {
-    if (!voice->lfo_countdown) {
-      lfo_update(voice, (double)voice->lfo_period * voice->sample_period);
-      if (lfoFilter && !sweeping)
-        set_filter(voice, voice->output_rate);
-      voice->lfo_countdown = voice->lfo_period;
-    }
-    --voice->lfo_countdown;
+  if (voice->lfo_active && !voice->lfo_countdown) {
+    lfo_update(voice, (double)voice->lfo_period * voice->sample_period);
+    if (lfoFilter && !sweeping)
+      set_filter(voice, voice->output_rate);
+    voice->lfo_countdown = voice->lfo_period;
   }
   /* The pitch envelope, once per control block as the others are. */
-  if (voice->penv_active) {
-    if (!voice->penv_countdown) {
-      pitch_env_advance(voice, (double)voice->penv_period *
-                                 voice->sample_period);
-      voice->penv_ratio = std::pow(2.0, voice->penv_value / 1200.0);
-      voice->penv_countdown = voice->penv_period;
-    }
-    --voice->penv_countdown;
+  if (voice->penv_active && !voice->penv_countdown) {
+    pitch_env_advance(voice, (double)voice->penv_period *
+                               voice->sample_period);
+    voice->penv_ratio = std::pow(2.0, voice->penv_value / 1200.0);
+    voice->penv_countdown = voice->penv_period;
   }
   /* The filter envelope, once per control block rather than per sample
      (`M-074`). A voice whose envelope cannot move the corner - no filter
      or no depth - never enters here and its section is solved once at
      note-on, as it was before this envelope existed. */
-  if (sweeping) {
-    if (!voice->control_countdown) {
-      filter_env_advance(voice, (double)voice->control_period *
-                                  voice->sample_period);
-      set_filter(voice, voice->output_rate);
-      voice->control_countdown = voice->control_period;
-    }
-    --voice->control_countdown;
+  if (sweeping && !voice->control_countdown) {
+    filter_env_advance(voice, (double)voice->control_period *
+                                voice->sample_period);
+    set_filter(voice, voice->output_rate);
+    voice->control_countdown = voice->control_period;
   }
   /* The pan, after the LFOs so that the first tick snaps to a pan their
      first update has already moved. */
@@ -3002,10 +3091,41 @@ void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
     pan_tick(voice);
     voice->pan_countdown = voice->pan_period;
   }
-  --voice->pan_countdown;
 }
 
-bool voice_wave(struct XpJv1080Voice *voice, double *out)
+/* After controls_update every countdown that runs is at least one: the
+   periods are (see jv1080_voice_start). */
+size_t controls_clear(const struct XpJv1080Voice *voice, bool sweeping)
+{
+  size_t clear = voice->pan_countdown;
+  if (voice->lfo_active && voice->lfo_countdown < clear)
+    clear = voice->lfo_countdown;
+  if (voice->penv_active && voice->penv_countdown < clear)
+    clear = voice->penv_countdown;
+  if (sweeping && voice->control_countdown < clear)
+    clear = voice->control_countdown;
+  return clear;
+}
+
+void controls_elapse(struct XpJv1080Voice *voice, bool sweeping,
+                     size_t samples)
+{
+  if (voice->lfo_active)
+    voice->lfo_countdown -= samples;
+  if (voice->penv_active)
+    voice->penv_countdown -= samples;
+  if (sweeping)
+    voice->control_countdown -= samples;
+  voice->pan_countdown -= samples;
+}
+
+void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
+{
+  controls_update(voice, sweeping, lfoFilter);
+  controls_elapse(voice, sweeping, 1u);
+}
+
+XP_VOICE_STAGE bool voice_wave(struct XpJv1080Voice *voice, double *out)
 {
   /* THE INTERPOLATOR IS A FOUR-POINT CUBIC B-SPLINE, the kernel this
      chip was measured to use - the same one `oscillator.cc` gives the
@@ -3039,19 +3159,41 @@ bool voice_wave(struct XpJv1080Voice *voice, double *out)
        cycle, not an index into `pcm`. Every one of the four taps goes
        through the same mapping, so the turn needs no special case: the
        interpolator reads across it exactly as it reads anywhere else. */
-    long long c0 = (long long)voice->position;
+    const size_t c0 =
+      whole_part_near(voice->position, &voice->position_whole);
     frac = voice->position - (double)c0;
-    struct PingPongCycle c;
-    if (ping_pong_cycle(voice, &c)) {
-      v0 = cycle_value(&c, cycle_wrap(c0, c.cycle));
-      v1 = cycle_value(&c, cycle_wrap(c0 + 1, c.cycle));
-      vBack = cycle_value(&c, cycle_wrap(c0 - 1, c.cycle));
-      vFwd = cycle_value(&c, cycle_wrap(c0 + 2, c.cycle));
-    } else {
+    const size_t first = voice->loop_first, last = voice->loop_last;
+    const size_t span = last - first + 1u;
+    if (last >= voice->pcm_count || last < first) {
       v0 = v1 = vBack = vFwd = 0.0;
+    } else if (c0 > span && c0 + 2u < 2u * span) {
+      /* All four taps inside the forward pass: cycle_value's own reads,
+         without its tests. */
+      const int32_t *at = voice->pcm + first + (c0 - span);
+      vBack = (double)at[-1];
+      v0 = (double)at[0];
+      v1 = (double)at[1];
+      vFwd = (double)at[2];
+    } else if (c0 >= 1u && c0 + 3u < span) {
+      /* All four inside the reflected pass, short of the turn at its
+         end: the same, about the turn value. */
+      const double turn = (double)voice->pcm[last];
+      const int32_t *at = voice->pcm + (last - 1u - c0);
+      vBack = 2.0 * turn - (double)at[1];
+      v0 = 2.0 * turn - (double)at[0];
+      v1 = 2.0 * turn - (double)at[-1];
+      vFwd = 2.0 * turn - (double)at[-2];
+    } else {
+      struct PingPongCycle c;
+      ping_pong_cycle(voice, &c);
+      const long long i = (long long)c0;
+      v0 = cycle_value(&c, cycle_wrap(i, c.cycle));
+      v1 = cycle_value(&c, cycle_wrap(i + 1, c.cycle));
+      vBack = cycle_value(&c, cycle_wrap(i - 1, c.cycle));
+      vFwd = cycle_value(&c, cycle_wrap(i + 2, c.cycle));
     }
   } else {
-  size_t i0 = (size_t)voice->position;
+  size_t i0 = whole_part_near(voice->position, &voice->position_whole);
   /* The loop's last sample is a valid read head position - its partner
      for the interpolation is the loop's first sample - so only a head
      genuinely past it has run off the end. THE LOOP INCLUDES THAT LAST
@@ -3107,7 +3249,7 @@ bool voice_wave(struct XpJv1080Voice *voice, double *out)
   return true;
 }
 
-bool voice_envelope(struct XpJv1080Voice *voice)
+XP_VOICE_STAGE bool voice_envelope(struct XpJv1080Voice *voice)
 {
   /* The envelope, one segment at a time. The attack follows its measured
      shape over its measured duration; every later segment moves linearly
@@ -3159,7 +3301,9 @@ bool voice_envelope(struct XpJv1080Voice *voice)
                   voice->sample_period / voice->segment_total
               : 0.0);
 #else
-          voice->envelope_units_amplitude = amp_env_units_amplitude(units);
+          voice->envelope_units_amplitude = amp_env_units_amplitude(
+            amp_env_level_interval_near(units, &voice->envelope_interval),
+            units);
 #endif
           voice->envelope_units = units;
         }
@@ -3208,39 +3352,31 @@ double fxm_step(struct XpJv1080Voice *voice)
   return ratio;
 }
 
-bool voice_advance(struct XpJv1080Voice *voice)
+/* The read head's step for one sample, before FXM: the element's own
+   increment under every pitch factor in force, held to the most the head
+   may advance. Nothing in it moves between two control blocks unless a
+   portamento glide is running. */
+XP_VOICE_STAGE double voice_step(const struct XpJv1080Voice *voice)
 {
-  const double fxm = fxm_step(voice);
-  if (voice->porta_left) {
-    if (--voice->porta_left) {
-      voice->porta_ratio *= voice->porta_factor;
-      voice->porta_cents += voice->porta_cents_step;
-    } else {
-      voice->porta_ratio = voice->porta_end_ratio;
-      voice->porta_cents = voice->porta_end_cents;
-    }
-  }
+  double step = voice->increment * voice->bend_ratio *
+    voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
+  if (voice->lfo_active)
+    step *= voice->lfo_pitch_ratio;
+  if (step > voice->step_ceiling)
+    step = voice->step_ceiling;
+  return step;
+}
+
+/* Moves the read head by `step`. False once the element has played out. */
+XP_VOICE_STAGE bool voice_move(struct XpJv1080Voice *voice, double step)
+{
   if (voice->reverse) {
-    double step = voice->increment * voice->bend_ratio *
-      voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
-    if (voice->lfo_active)
-      step *= voice->lfo_pitch_ratio;
-    if (step > voice->step_ceiling)
-      step = voice->step_ceiling;
-    step *= fxm;
     voice->position -= step;
     if (voice->position < 1.0) {
       voice->active = false;
       return false;
     }
   } else {
-    double step = voice->increment * voice->bend_ratio *
-      voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
-    if (voice->lfo_active)
-      step *= voice->lfo_pitch_ratio;
-    if (step > voice->step_ceiling)
-      step = voice->step_ceiling;
-    step *= fxm;
     voice->position += step;
     if (voice->in_cycle) {
       /* Wrapped by the cycle, not by the loop's length: a full cycle is
@@ -3266,6 +3402,21 @@ bool voice_advance(struct XpJv1080Voice *voice)
     }
   }
   return true;
+}
+
+XP_VOICE_STAGE bool voice_advance(struct XpJv1080Voice *voice)
+{
+  const double fxm = fxm_step(voice);
+  if (voice->porta_left) {
+    if (--voice->porta_left) {
+      voice->porta_ratio *= voice->porta_factor;
+      voice->porta_cents += voice->porta_cents_step;
+    } else {
+      voice->porta_ratio = voice->porta_end_ratio;
+      voice->porta_cents = voice->porta_end_cents;
+    }
+  }
+  return voice_move(voice, voice_step(voice) * fxm);
 }
 
 }  // namespace
@@ -3452,20 +3603,39 @@ bool jv1080_voice_render(struct XpJv1080Voice *voice, float *l, float *r,
   const bool lfoFilter = voice->filter_type &&
     (voice->lfo_cutoff_units[0] != 0.0 || voice->lfo_cutoff_units[1] != 0.0);
 
-  for (size_t n = 0; n < frames; ++n) {
-    voice_controls(voice, sweeping, lfoFilter);
-    double sample;
-    if (!voice_wave(voice, &sample))
+  for (size_t n = 0; n < frames;) {
+    controls_update(voice, sweeping, lfoFilter);
+    size_t run = controls_clear(voice, sweeping);
+    if (run > frames - n)
+      run = frames - n;
+    /* With no glide and no FXM the step holds until the next control
+       block; FXM's factor is then one, which changes no product. */
+    const bool steady = !voice->porta_left && !voice->fxm_active;
+    const double step = steady ? voice_step(voice) : 0.0;
+    const double left = voice->gain_left, right = voice->gain_right;
+    size_t done = 0;
+    bool ended = false;
+    while (done < run && !ended) {
+      double sample;
+      const size_t at = n + done;
+      /* The sample counts as rendered once its control blocks have run,
+         whichever stage then ends the voice. */
+      ++done;
+      if (!voice_wave(voice, &sample) || !voice_envelope(voice)) {
+        ended = true;
+        break;
+      }
+      double value = voice_tvf(voice, voice_tva(voice, sample));
+      l[at] += (float)(value * left);
+      r[at] += (float)(value * right);
+      if (unpanned)
+        unpanned[at] += (float)value;
+      ended = !(steady ? voice_move(voice, step) : voice_advance(voice));
+    }
+    controls_elapse(voice, sweeping, done);
+    if (ended)
       break;
-    if (!voice_envelope(voice))
-      break;
-    double value = voice_tvf(voice, voice_tva(voice, sample));
-    l[n] += (float)(value * voice->gain_left);
-    r[n] += (float)(value * voice->gain_right);
-    if (unpanned)
-      unpanned[n] += (float)value;
-    if (!voice_advance(voice))
-      break;
+    n += run;
   }
   return voice->active;
 }

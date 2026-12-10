@@ -2,6 +2,7 @@
 #include "eq.h"
 
 #include "common/constants.h"
+#include "common/rest.h"
 #include "devices/sc88.h"
 
 #include <cstring>
@@ -123,6 +124,15 @@ void eq_process(struct xp_eq *eq, float *stereo, size_t frames)
       float x = stereo[k * 2 + ch];
       stereo[k * 2 + ch] = step(&eq->high, ch, step(&eq->low, ch, x));
     }
+}
+
+bool eq_idle(const struct xp_eq *eq, const float *stereo, size_t frames)
+{
+  if (!eq || !eq->enabled || !stereo)
+    return false;
+  return all_zero(stereo, frames * 2u) &&
+    all_zero(eq->low.x1, 2) && all_zero(eq->low.y1, 2) &&
+    all_zero(eq->high.x1, 2) && all_zero(eq->high.y1, 2);
 }
 
 }}  // namespace EmuSC::Xp
