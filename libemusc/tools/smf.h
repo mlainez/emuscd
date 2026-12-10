@@ -71,6 +71,11 @@ File load(const std::string &path);
 // fit in 128-bit intermediate arithmetic.
 uint64_t to_sample(uint64_t num, uint64_t den, uint64_t rate);
 
+// to_sample() in 64-bit integers alone, which is what a target without a
+// 128-bit integer runs; the same result for every input whose result fits
+// 64 bits.
+uint64_t to_sample_portable(uint64_t num, uint64_t den, uint64_t rate);
+
 }  // namespace smf
 
 #endif

@@ -68,6 +68,11 @@ emuscd --device sc88 --name "My Synth"
                     this thread on the first, the pool's from the last
                     down, so a core kept out of scheduling (isolcpus)
                     still gets one. Without --threads, one per CPU listed
+--max-voices N      Cap simultaneous voices below the device's own
+                    polyphony (24 SC-55, 28 SC-55mkII/JV-880, 64
+                    SC-88/JV-1080), trading polyphony for headroom on a
+                    host too slow to sustain the device's worst case
+                    (default: the device's own)
 --stats             Every 5 s on stderr: render time per block as a
                     share of its playing time (avg, p99, max)
 --gain-db DB        Output gain in dB, linear multiplier 10^(DB/20) applied
@@ -166,6 +171,11 @@ emusc-winmidi.exe --device sc88 --midi-in "loopMIDI Port"
 --rate HZ            Audio sample rate (default: 48000)
 --block N            Audio frames per wave buffer (default: 256)
 --latency MS         Requested output buffer size in ms (default: 20)
+--max-voices N       Cap simultaneous voices below the device's own
+                     polyphony (24 SC-55, 28 SC-55mkII/JV-880, 64
+                     SC-88/JV-1080), trading polyphony for headroom on a
+                     machine too slow to sustain the device's worst case
+                     (default: the device's own)
 --gain-db DB         Output gain in dB, linear multiplier 10^(DB/20) applied
                      to the final samples (default: 0, no change - a
                      listening-convenience knob only, see emusc-render's

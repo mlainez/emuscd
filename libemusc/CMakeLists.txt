@@ -16,10 +16,11 @@ option(BUILD_SHARED_LIBS "Build libemusc as a shared library" ON)
 # MinGW 32-bit toolchain file targets - and OFF everywhere else, 64-bit Windows
 # included. A builder can override either default.
 #
-# Nothing is gated on it yet: it is here ahead of its first use so the switch
-# and its wiring can be reviewed apart from the first approximation that turns
-# it on. An optimization that preserves the output belongs outside it, enabled
-# on every platform unconditionally.
+# The XP engines' voice paths are gated on it (engines/xp/oscillator.cc,
+# engines/xp/tva.cc, engines/xp/devices/jv1080_voice.cc), so a build with it
+# ON does not render those devices to the same bytes as a build with it OFF.
+# An optimization that preserves the output belongs outside it, enabled on
+# every platform unconditionally.
 if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
   set(EMUSC_LEGACY_DSP_FAST_DEFAULT ON)
 else()

@@ -88,42 +88,59 @@ Synth::Synth(ControlRom &controlRom, WaveRom &waveRom, SoundMap map)
 // fixed at init.
 bool Synth::_xp_configure(uint32_t sampleRate)
 {
-  if (_xpDevice) {
-    Xp::device_destroy(_xpDevice);
-    delete _xpDevice;
-    _xpDevice = nullptr;
-  }
+  Xp::Device *previous = _xpDevice;
+  _xpDevice = nullptr;
 
   const std::vector<uint8_t> &ctrl = _ctrlRom.device_rom();
-  const std::vector<std::vector<uint8_t>> &chips = _waveRom.raw_chips();
-
-  if (ctrl.empty() || chips.size() != XP_WAVE_CHIP_COUNT) {
-    std::fprintf(stderr, "libEmuSC: %s needs its control ROM and "
-                 "%d wave ROM images, got %zu\n", _ctrlRom.model().c_str(),
-                 (int) XP_WAVE_CHIP_COUNT, chips.size());
-    return false;
-  }
-
-  const uint8_t *raw[XP_WAVE_CHIP_COUNT];
+  const uint8_t *chips[XP_WAVE_CHIP_COUNT];
   size_t sizes[XP_WAVE_CHIP_COUNT];
-  for (int i = 0; i < (int) XP_WAVE_CHIP_COUNT; i++) {
-    raw[i]   = chips[i].data();
-    sizes[i] = chips[i].size();
-  }
+  bool ok = !ctrl.empty();
+  Xp::Device *device = new Xp::Device();
 
-  _xpDevice = new Xp::Device();
   /* The wrap is not a choice: the wave directory's own pitch corrections are
      cut against a loop traversal of `span / step` output samples, which is
      what carrying the remainder gives. `sc88_oscillator_wrapped_phase` holds
      the evidence and `sc88_oscillator_test` holds the arithmetic. */
-  if (!Xp::device_init_raw(_xpDevice, ctrl.data(), ctrl.size(), raw, sizes,
-                           (double) sampleRate, XP_WRAP_FULL_CARRY)) {
-    delete _xpDevice;
-    _xpDevice = nullptr;
+  if (ok && previous) {
+    // The open engine already holds the chips descrambled, and the wave ROM
+    // no longer holds them at all: the new engine copies those.
+    for (int i = 0; i < (int) XP_WAVE_CHIP_COUNT; i++) {
+      chips[i] = previous->decoded_chips[i];
+      sizes[i] = previous->banks[i * 2].size + previous->banks[i * 2 + 1].size;
+    }
+    ok = Xp::device_init_decoded(device, ctrl.data(), ctrl.size(), chips,
+                                 sizes, (double) sampleRate,
+                                 XP_WRAP_FULL_CARRY);
+  } else if (ok) {
+    try {
+      const std::vector<std::vector<uint8_t>> &raw = _waveRom.raw_chips();
+      ok = raw.size() == XP_WAVE_CHIP_COUNT;
+      for (int i = 0; ok && i < (int) XP_WAVE_CHIP_COUNT; i++) {
+        chips[i] = raw[i].data();
+        sizes[i] = raw[i].size();
+      }
+      ok = ok && Xp::device_init_raw(device, ctrl.data(), ctrl.size(), chips,
+                                     sizes, (double) sampleRate,
+                                     XP_WRAP_FULL_CARRY);
+    } catch (const std::string &) {
+      ok = false;
+    }
+    // The engine has its own descrambled copy now, or never will.
+    _waveRom.release_raw_chips();
+  }
+
+  if (previous) {
+    Xp::device_destroy(previous);
+    delete previous;
+  }
+  if (!ok) {
+    delete device;
     std::fprintf(stderr, "libEmuSC: the XP engine refused %s's ROM images\n",
                  _ctrlRom.model().c_str());
     return false;
   }
+
+  _xpDevice = device;
   if (_maxVoicesSet)
     Xp::device_set_max_voices(_xpDevice, _maxVoices);
   if (_renderPool)
@@ -149,7 +166,9 @@ void Synth::set_render_threads(unsigned threads,
     Xp::device_set_worker_pool(_xpDevice, nullptr);
   delete _renderPool;
   _renderPool = nullptr;
-  if (threads == 1)
+  // Only the XP engine divides its work; for any other device the pool's
+  // threads would never be given a job.
+  if (threads == 1 || !_ctrlRom.uses_xp_engine())
     return;
   Xp::WorkerPool *pool = new Xp::WorkerPool(
     threads, workerCpus.data(), (unsigned) workerCpus.size());
@@ -903,10 +922,16 @@ void Synth::_apply_midi_sysex(uint8_t *data, uint16_t length)
     return;
   }
 
-  std::printf("libEmuSC: Valid SysEx  message received: ");
-  for (int i = 0; i < length; i ++)
-    std::printf("%x ", (int) data[i]);
-  std::printf("\n");
+  // EMUSC_DEBUG_SYSEX prints every accepted Roland SysEx message. Off by
+  // default: this is the thread that renders audio, and a write to a
+  // terminal or a pipe can block it. Diagnostics only.
+  static const bool dbgSysEx = getenv("EMUSC_DEBUG_SYSEX") != nullptr;
+  if (dbgSysEx) {
+    std::printf("libEmuSC: Valid SysEx  message received: ");
+    for (int i = 0; i < length; i ++)
+      std::printf("%x ", (int) data[i]);
+    std::printf("\n");
+  }
 
   if (data[4] == 0x11) {
     std::fprintf(stderr, "SysEx responses are not implemented yet\n");
@@ -1002,9 +1027,39 @@ int Synth::get_next_frame(float &lOut, float &rOut)
 
 int Synth::get_next_frames(float *out, size_t frames)
 {
-  if (!_xpDevice || _sampleRate == 0) {
-    for (size_t f = 0; f < frames; f++)
-      get_next_frame(out[f * 2], out[f * 2 + 1]);
+  if (_sampleRate == 0) {
+    std::fill(out, out + frames * 2, 0.0f);
+    return 0;
+  }
+
+  if (!_xpDevice) {
+    size_t done = 0;
+    while (done < frames) {
+      // get_next_frame() renders the next control period when the last one
+      // is used up; what is left of a period is then copied in one run.
+      const int left = _hostSampleBufWIndex - _hostSampleBufRIndex;
+      if (left <= 0) {
+        get_next_frame(out[done * 2], out[done * 2 + 1]);
+        done++;
+        continue;
+      }
+      const size_t run = std::min(frames - done, (size_t) left);
+      const float *l = _hostSampleBufL.data() + _hostSampleBufRIndex;
+      const float *r = _hostSampleBufR.data() + _hostSampleBufRIndex;
+      float *block = out + done * 2;
+      uint32_t clipped = 0;
+      for (size_t i = 0; i < run; i++) {
+        clipped += (l[i] > 1.0f || l[i] < -1.0f) +
+                   (r[i] > 1.0f || r[i] < -1.0f);
+        block[i * 2] = std::clamp(l[i], -1.0f, 1.0f);
+        block[i * 2 + 1] = std::clamp(r[i], -1.0f, 1.0f);
+      }
+      if (clipped)
+        _numClippedSamples.fetch_add(clipped, std::memory_order_relaxed);
+      _hostSampleBufRIndex += (int) run;
+      _framesDelivered += run;
+      done += run;
+    }
     return 0;
   }
 
@@ -1170,7 +1225,13 @@ void Synth::set_audio_format(uint32_t sampleRate, uint8_t channels)
   _midiInputFree = 0.0;
   midiMutex.unlock();
 
+  // A second call replaces the parts of the first: appending would leave
+  // two parts on every channel, and growing the vector copies parts that
+  // each own a mutex.
+  _parts.clear();
   _init_parts();
+  _hostSampleBufRIndex = 0;
+  _hostSampleBufWIndex = 0;
 
   _hostSampleBufL.resize(std::ceil(256 * sampleRate / 32000.0) + 1);
   _hostSampleBufR.resize(std::ceil(256 * sampleRate / 32000.0) + 1);
