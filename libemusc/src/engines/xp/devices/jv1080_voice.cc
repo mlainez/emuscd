@@ -45,7 +45,7 @@ namespace {
    recovered law. The slope converges to 0.391 dB per step at the top and
    steepens to 0.96 dB per step at value 8, so it is neither the square law
    nor a constant-dB table. */
-const struct { uint8_t value; double db; } kAmpEnvLevelTable[] = {
+constexpr struct { uint8_t value; double db; } kAmpEnvLevelTable[] = {
   {   8u, -56.65 }, {  16u, -48.98 }, {  24u, -43.60 }, {  32u, -39.24 },
   {  48u, -31.71 }, {  64u, -24.93 }, {  80u, -18.47 }, {  96u, -12.13 },
   { 112u,  -5.86 }, { 127u,   0.00 },
@@ -125,38 +125,95 @@ double pan_difference_asymmetric(double offset)
   return offset < 0.0 ? -m : m;
 }
 
-/* interpolate_points over the level table, read in place: this runs once
-   per sample per voice inside an envelope segment. */
-double amp_env_level_db(double units)
+constexpr unsigned kAmpEnvLevelCount =
+  (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
+
+/* One over the width of the table's interval ending at each entry, where
+   that is a power of two and so multiplying by it is the division; zero
+   where it is not (the last interval is 15 wide) and at the first entry,
+   which ends no interval. */
+constexpr double kAmpEnvLevelSpanInverse[] = {
+  0.0, 0.125, 0.125, 0.125, 0.0625, 0.0625, 0.0625, 0.0625, 0.0625, 0.0,
+};
+
+constexpr bool amp_env_span_inverses_exact()
 {
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  if (units <= (double)kAmpEnvLevelTable[0].value)
-    return kAmpEnvLevelTable[0].db;
-  for (unsigned i = 1; i < count; ++i) {
-    const double x1 = kAmpEnvLevelTable[i].value;
-    if (units <= x1) {
-      const double x0 = kAmpEnvLevelTable[i - 1].value;
-      const double y0 = kAmpEnvLevelTable[i - 1].db;
-      const double t = (units - x0) / (x1 - x0);
-      return y0 + t * (kAmpEnvLevelTable[i].db - y0);
-    }
+  for (unsigned i = 1; i < kAmpEnvLevelCount; ++i) {
+    const int span =
+      kAmpEnvLevelTable[i].value - kAmpEnvLevelTable[i - 1u].value;
+    const bool powerOfTwo = span > 0 && !(span & (span - 1));
+    if (powerOfTwo ? kAmpEnvLevelSpanInverse[i] * span != 1.0
+                   : kAmpEnvLevelSpanInverse[i] != 0.0)
+      return false;
   }
-  return kAmpEnvLevelTable[count - 1].db;
+  return kAmpEnvLevelSpanInverse[0] == 0.0;
+}
+static_assert(sizeof kAmpEnvLevelSpanInverse /
+                sizeof kAmpEnvLevelSpanInverse[0] == kAmpEnvLevelCount &&
+              amp_env_span_inverses_exact(),
+              "one exact inverse per power-of-two interval of the table");
+
+/* Which interval of the level table `units` falls in: i for
+   (value[i-1], value[i]], 0 at or below the first entry and the table's
+   count above the last. */
+unsigned amp_env_level_interval(double units)
+{
+  if (units <= (double)kAmpEnvLevelTable[0].value)
+    return 0u;
+  for (unsigned i = 1; i < kAmpEnvLevelCount; ++i)
+    if (units <= (double)kAmpEnvLevelTable[i].value)
+      return i;
+  return kAmpEnvLevelCount;
+}
+
+/* amp_env_level_interval, trying the interval `*hint` names before the
+   search and leaving the answer there: a segment's level moves through
+   one interval for many samples in a row. */
+inline unsigned amp_env_level_interval_near(double units, unsigned *hint)
+{
+  const unsigned i = *hint;
+  if (i >= 1u && i < kAmpEnvLevelCount &&
+      units > (double)kAmpEnvLevelTable[i - 1u].value &&
+      units <= (double)kAmpEnvLevelTable[i].value)
+    return i;
+  return *hint = amp_env_level_interval(units);
+}
+
+/* interpolate_points over the level table, read in place and inside the
+   interval the caller has already found: this runs once per sample per
+   voice inside an envelope segment. */
+inline double amp_env_level_db(unsigned interval, double units)
+{
+  if (interval == 0u)
+    return kAmpEnvLevelTable[0].db;
+  if (interval >= kAmpEnvLevelCount)
+    return kAmpEnvLevelTable[kAmpEnvLevelCount - 1u].db;
+  const double x0 = kAmpEnvLevelTable[interval - 1u].value;
+  const double y0 = kAmpEnvLevelTable[interval - 1u].db;
+  const double inverse = kAmpEnvLevelSpanInverse[interval];
+  const double t = inverse != 0.0
+    ? (units - x0) * inverse
+    : (units - x0) / ((double)kAmpEnvLevelTable[interval].value - x0);
+  return y0 + t * (kAmpEnvLevelTable[interval].db - y0);
 }
 
 /* A level in the record's own 0-127 units as linear amplitude, through
    the level table, for any point between two values. Below the table's
    first entry, 8, the amplitude is taken as linear down to zero: that
-   stretch is not measured. */
-double amp_env_units_amplitude(double units)
+   stretch is not measured. `interval` is the one `units` falls in. */
+inline double amp_env_units_amplitude(unsigned interval, double units)
 {
   if (units <= 0.0)
     return 0.0;
   const double first = kAmpEnvLevelTable[0].value;
   if (units < first)
     return std::pow(10.0, kAmpEnvLevelTable[0].db / 20.0) * units / first;
-  return std::pow(10.0, amp_env_level_db(units) / 20.0);
+  return std::pow(10.0, amp_env_level_db(interval, units) / 20.0);
+}
+
+double amp_env_units_amplitude(double units)
+{
+  return amp_env_units_amplitude(amp_env_level_interval(units), units);
 }
 
 #ifdef EMUSC_LEGACY_DSP_FAST
@@ -164,39 +221,25 @@ double amp_env_units_amplitude(double units)
    own 32 kHz. */
 const unsigned kEnvelopeResyncSamples = 32u;
 
-/* Which interval of the level table `units` falls in: i for
-   (value[i-1], value[i]], 0 at or below the first entry and the table's
-   count above the last. Inside one interval the level is linear in dB, so
-   a segment moving linearly in units moves by one ratio per sample. */
-unsigned amp_env_level_interval(double units)
-{
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  if (units <= (double)kAmpEnvLevelTable[0].value)
-    return 0u;
-  for (unsigned i = 1; i < count; ++i)
-    if (units <= (double)kAmpEnvLevelTable[i].value)
-      return i;
-  return count;
-}
-
 /* amp_env_units_amplitude for a voice in a moving segment: the exact read
    once per kEnvelopeResyncSamples and whenever the interval changes, and
-   in between the last read scaled by the segment's constant ratio. `step`
-   is the segment's change in units per sample. Below the table and above
-   it there is no pow() to remove, and those reads stay exact. */
+   in between the last read scaled by the segment's constant ratio: inside
+   one interval the level is linear in dB, so a segment moving linearly in
+   units moves by one ratio per sample. `step` is the segment's change in
+   units per sample. Below the table and above it there is no pow() to
+   remove, and those reads stay exact. */
 double amp_env_units_amplitude_carried(struct XpJv1080Voice *voice,
                                        double units, double step)
 {
-  const unsigned count =
-    (unsigned)(sizeof kAmpEnvLevelTable / sizeof kAmpEnvLevelTable[0]);
-  const unsigned interval = amp_env_level_interval(units);
+  const unsigned count = kAmpEnvLevelCount;
+  const unsigned interval =
+    amp_env_level_interval_near(units, &voice->envelope_interval);
   if (voice->envelope_ratio_valid && voice->envelope_ratio_countdown &&
       interval == voice->envelope_ratio_interval) {
     --voice->envelope_ratio_countdown;
     return voice->envelope_units_amplitude * voice->envelope_ratio;
   }
-  const double amplitude = amp_env_units_amplitude(units);
+  const double amplitude = amp_env_units_amplitude(interval, units);
   if (interval == 0u || interval >= count) {
     voice->envelope_ratio_valid = false;
     return amplitude;
@@ -3197,7 +3240,9 @@ XP_VOICE_STAGE bool voice_envelope(struct XpJv1080Voice *voice)
                   voice->sample_period / voice->segment_total
               : 0.0);
 #else
-          voice->envelope_units_amplitude = amp_env_units_amplitude(units);
+          voice->envelope_units_amplitude = amp_env_units_amplitude(
+            amp_env_level_interval_near(units, &voice->envelope_interval),
+            units);
 #endif
           voice->envelope_units = units;
         }
