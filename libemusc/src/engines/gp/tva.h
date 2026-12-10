@@ -129,6 +129,16 @@ private:
   uint16_t _dynLevelEC, _envLevelEC;         // External chip's mirror of levels
   std::array<float, 256> _slewDynGain, _slewEnvGain;
 
+  // What produced the block _slewDynGain holds, when the slew ran it tick by
+  // tick: an identical block is not run again.
+  struct {
+    bool valid = false;
+    uint16_t mode = 0;
+    uint16_t startLevel = 0;
+    uint16_t endLevel = 0;
+    uint32_t counter = 0;
+  } _dynBlock;
+
   TVA();
 
   void _init_update(void);

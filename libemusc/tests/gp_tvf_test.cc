@@ -20,6 +20,7 @@
 #ifdef NDEBUG
 #error "this test is assertion-driven; NDEBUG compiles it away"
 #endif
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -538,6 +539,51 @@ void test_cents_chip_stop(void)
 }
 
 
+// A tick need not be a power of two of control periods long: over three the
+// walk is one line across 768 samples, and a block rendered after the tick has
+// run its length stays where the walk ended.
+void test_cents_tick_span(void)
+{
+  auto lut = cents_tables();
+  ControlRom::InstPartial ip = cents_partial(48, 0);
+  ip.TVFResonance = 1;
+  ip.TVFCOFKeyFlwIdx = KF_FULL;
+  int acc[JV_CTRL_DESTS] = {};
+  SVF svf(SVF::Mode::LowPass);
+
+  TvfJvLaw three = cents_law();
+  three.envTickPeriods = 3;
+
+  CentsRatioTvfLaw law(ip, 61, 100, *lut, three, acc, still_lfos());
+  const int before = law.cutoff_word();
+  assert(before == 0x3300);
+
+  // A fall of several octaves, so that the position in the tick reaches the
+  // coefficient's last bits.
+  acc[(int) JvCtrlDest::Cutoff] = -0x2000;
+  for (int i = 0; i < 3; i++)
+    law.update(still_lfos(), svf);
+  const int after = law.cutoff_word();
+  assert(after == law.target_word());
+  assert(after < before / 2);
+
+  SVF ref = svf;
+  for (int block = 0; block < 4; block++) {
+    Block out = impulse(), want = impulse();
+    law.apply_sample_set(svf, out);
+    for (int i = 0; i < 256; i++) {
+      const float t = std::min((256 * block + i + 1) / 768.0f, 1.0f);
+      const float f1 = std::max(before / 32768.0f +
+                                ((after - before) / 32768.0f) * t,
+                                (after & 0xff00) / 32768.0f);
+      ref.set_coefficients(f1, law.damping());
+      want[i] = ref.process_sample(want[i]);
+    }
+    assert(same_bits(out, want));
+  }
+}
+
+
 // Resonance slews by the profile's step per tick, starts on its target with
 // no glide, and reads the SOFT or HARD rows as the tone asks; LIMIT caps the
 // word at the resonance reached.
@@ -731,6 +777,7 @@ int main()
   test_cents_static();
   test_cents_ratio();
   test_cents_chip_stop();
+  test_cents_tick_span();
   test_cents_resonance();
   test_cents_envelope();
   test_cents_depth_and_saturation();

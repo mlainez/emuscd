@@ -300,6 +300,15 @@ if(BUILD_TESTING)
   endif()
   add_test(NAME gp_random_test COMMAND gp_random_test)
 
+  add_executable(gp_slew_test ../tests/gp_slew_test.cc)
+  target_include_directories(gp_slew_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  if(MSVC)
+    target_compile_options(gp_slew_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(gp_slew_test PRIVATE -UNDEBUG)
+  endif()
+  add_test(NAME gp_slew_test COMMAND gp_slew_test)
+
   # The filter laws take their tables, profile data and part parameters as
   # arguments, so the test builds them itself and needs no ROM.
   add_executable(gp_tvf_test ../tests/gp_tvf_test.cc

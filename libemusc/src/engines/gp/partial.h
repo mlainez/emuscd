@@ -51,9 +51,9 @@ public:
 	  int startDelay = 0);
   ~Partial();
 
-  // dryBus accumulates the panned stereo signal; sendBus accumulates the same
+  // dryBus accumulates the panned stereo signal; sendBus is assigned the same
   // signal taken before the panner, for the effect sends (PROVENANCE.md
-  // P-0182).
+  // P-0182), and is silent on a call that generates nothing.
   bool get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
 		      std::array<float, 256> &sendBus);
 

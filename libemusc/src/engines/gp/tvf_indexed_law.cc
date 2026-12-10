@@ -100,12 +100,16 @@ IndexedTvfLaw::IndexedTvfLaw(ControlRom::InstPartial &instPartial,
 // static variable controlled by instrument definition and SySEx messsages.
 void IndexedTvfLaw::apply_sample_set(SVF &svf, std::array<float, 256> &dryBus)
 {
-  _smooth_cutoff();
-
-  for (int i = 0; i < 256; i++) {
-    svf.set_cutoff_freq(_coFreq[i]);
-    dryBus[i] = svf.process_sample(dryBus[i]);
+  if (!_smooth_cutoff()) {
+    svf.set_cutoff_freq(_envLevel);
+    svf.process_block(dryBus.data(), 256);
+    return;
   }
+
+  const int *coFreq = _coFreq.data();
+  svf.process_block(dryBus.data(), 256, [coFreq](SVF &filter, int i) {
+    filter.set_cutoff_freq(coFreq[i]);
+  });
 }
 
 
@@ -130,14 +134,16 @@ void IndexedTvfLaw::apply_sample_set(SVF &svf, std::array<float, 256> &dryBus)
 // keeps the settled cutoff exactly at the value _iterate_phase() computed,
 // which is what the reference's steady state measures at; the reference's
 // per-sample shape inside the period is finer than the measurement resolves.
-void IndexedTvfLaw::_smooth_cutoff(void)
+//
+// Returns whether the cutoff moves inside this period. When it does, _coFreq
+// holds its value at each sample; when it does not, the cutoff is _envLevel
+// for the whole period and _coFreq is left alone.
+bool IndexedTvfLaw::_smooth_cutoff(void)
 {
   int speed = _envLevelMode & 0xff;
 
-  if (speed == 0x00 || speed == 0xaf || _envLevel == _prevEnvLevel) {
-    _coFreq.fill(_envLevel);
-    return;
-  }
+  if (speed == 0x00 || speed == 0xaf || _envLevel == _prevEnvLevel)
+    return false;
 
   float level = _prevEnvLevel;
   float step = (_envLevel - _prevEnvLevel) / 256.0f;
@@ -147,6 +153,7 @@ void IndexedTvfLaw::_smooth_cutoff(void)
   }
 
   _coFreq[255] = _envLevel;                  // land exactly on the target
+  return true;
 }
 
 

@@ -43,7 +43,7 @@ public:
 
   SVF(Mode mode);
 
-  void set_cutoff_freq(int coFreq);
+  inline void set_cutoff_freq(int coFreq) { _f = coFreq / 32768.0f; }
   void set_resonance(int resonance );
 
   // F1 and Q1 as the topology defines them, with 1.0 meaning 1.0.
@@ -54,6 +54,28 @@ public:
     float hp = svf_step(input, _f, _q, _lp, _bp);
 
     return (_mode == Mode::LowPass) ? _lp : hp;
+  }
+
+  // Filter a block in place. prepare(filter, i) runs before sample i and may
+  // set that sample's coefficients. The state is worked on in a copy, so the
+  // block's stores cannot alias it and it stays in registers.
+  template <typename Prepare>
+  inline void process_block(float *block, int length, Prepare &&prepare)
+  {
+    SVF filter = *this;
+
+    for (int i = 0; i < length; i++) {
+      prepare(filter, i);
+      block[i] = filter.process_sample(block[i]);
+    }
+
+    *this = filter;
+  }
+
+  // The same at the coefficients the filter already has.
+  inline void process_block(float *block, int length)
+  {
+    process_block(block, length, [](SVF &, int) {});
   }
 
   void clear();
