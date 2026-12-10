@@ -99,6 +99,15 @@ void output_init(struct xp_output *out, double rate);
 void output_reset(struct xp_output *out);
 void output_process(struct xp_output *out, float *stereo, size_t frames);
 
+/* True when the stage is at rest and `stereo` is `frames` of zeros
+   (common/rest.h): the block is then set to what output_process() would
+   have made of it, +0 in every sample whatever the signs that came in,
+   the hold's position is stepped past it, and output_process() must not
+   be called for it. This is the stage that makes skipping the effects
+   upstream safe: its result does not depend on the sign of a zero in its
+   input or its state. False means nothing was done. */
+bool output_idle(struct xp_output *out, float *stereo, size_t frames);
+
 }}  // namespace EmuSC::Xp
 #endif
 

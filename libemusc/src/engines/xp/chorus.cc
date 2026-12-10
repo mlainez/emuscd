@@ -5,6 +5,7 @@
 #include "common/constants.h"
 #include "devices/sc88.h"
 
+#include <cfloat>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -68,6 +69,15 @@ float tap(const struct xp_chorus *ch, double back)
   return (float)((1.0 - frac) * ch->buf[i0] + frac * ch->buf[i1]);
 }
 
+/* Every value the chorus carries from one frame to the next, the sweep's
+   phase aside: that is a position. */
+bool stateIsZero(const struct xp_chorus *ch)
+{
+  return ch->pre_state == 0.0f && ch->fb_state_l == 0.0f &&
+    ch->fb_state_r == 0.0f && ch->fb_hp_x1 == 0.0 && ch->fb_hp_y1 == 0.0 &&
+    all_zero(ch->buf, ch->len);
+}
+
 }  // namespace
 
 bool chorus_init(struct xp_chorus *ch, double outputRate,
@@ -83,6 +93,7 @@ bool chorus_init(struct xp_chorus *ch, double outputRate,
   if (!ch->buf)
     return false;
   ch->output_rate = outputRate;
+  ch->rest.quiet_frames = ch->len;
   ch->pre_in = 1.0f;
   ch->modulator = profile->chorusModulator;
   ch->feedback_tap = profile->chorusFeedbackTap;
@@ -124,6 +135,8 @@ void chorus_reset(struct xp_chorus *ch)
   ch->fb_state_r = 0.0f;
   ch->fb_hp_x1 = 0.0;
   ch->fb_hp_y1 = 0.0;
+  ch->rest.resting = false;
+  ch->rest.quiet_frames = ch->len;
 }
 
 bool chorus_macro(const struct xp_rom *rom, uint8_t macro, uint8_t out[8])
@@ -201,6 +214,7 @@ void chorus_process(struct xp_chorus *ch, const float *send, float *stereo,
 {
   if (!ch || !ch->active || !ch->buf || !send || !stereo)
     return;
+  ch->rest.resting = false;
   for (size_t k = 0; k < frames; ++k) {
     /* The sweep, in the shape this device was measured to use. A sine runs
        -1..+1 about the nominal delay; a rising triangle runs 0..+1 above
@@ -246,6 +260,39 @@ void chorus_process(struct xp_chorus *ch, const float *send, float *stereo,
     stereo[k * 2] += ch->level * left;
     stereo[k * 2 + 1] += ch->level * right;
   }
+}
+
+bool chorus_idle(struct xp_chorus *ch, const float *send, size_t frames)
+{
+#if FLT_EVAL_METHOD != 0
+  /* Where the compiler evaluates doubles wider than a double, how the
+     phase rounds from frame to frame is whatever it made of
+     chorus_process()'s own loop, and a second loop here has no way to
+     promise the same. The chorus is never idle in such a build. */
+  (void)ch;
+  (void)send;
+  (void)frames;
+  return false;
+#else
+  if (!ch || !ch->active || !ch->buf || !send)
+    return false;
+  if (!rest_through(&ch->rest, send, frames, ch->len,
+                    [ch] { return stateIsZero(ch); }))
+    return false;
+  ch->pos = ring_forward(ch->pos, frames, ch->len);
+  /* The phase is a running sum that rounds to a double at every step, so
+     it has no closed form and is stepped frame by frame, as
+     chorus_process() steps it. */
+  double phase = ch->phase;
+  const double step = ch->phase_step;
+  for (size_t k = 0; k < frames; ++k) {
+    phase += step;
+    if (phase >= 1.0)
+      phase -= 1.0;
+  }
+  ch->phase = phase;
+  return true;
+#endif
 }
 
 }}  // namespace EmuSC::Xp

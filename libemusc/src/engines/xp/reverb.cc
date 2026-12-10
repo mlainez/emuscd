@@ -48,6 +48,20 @@ unsigned scaleAddr(unsigned addr, double scale)
   return (unsigned)((double)addr * scale + 0.5);
 }
 
+/* Every value the reverb carries from one frame to the next. */
+bool stateIsZero(const struct xp_reverb *rv)
+{
+  if (rv->pre_state != 0.0f || rv->tank_return != 0.0f ||
+      rv->damp_state[0] != 0.0f || rv->damp_state[1] != 0.0f)
+    return false;
+  /* The predelay line counts even while the predelay is zero and nothing
+     reads it: the parameter can be raised later, and the read then lands
+     on what the line holds. */
+  if (rv->pre_delay_buf && !all_zero(rv->pre_delay_buf, rv->pre_delay_len))
+    return false;
+  return all_zero(rv->eram, rv->eram_len);
+}
+
 }  // namespace
 
 bool reverb_tap_gains(const struct xp_rom *rom, float gains[XP_REVERB_TAPS])
@@ -244,6 +258,7 @@ bool reverb_init(struct xp_reverb *rv, const struct xp_rom *rom,
   if (!rv->eram)
     return false;
   rv->eram_pos = 0;
+  rv->rest.quiet_frames = rv->eram_len;
   /* The eight tap gains are in the program's coefficient RAM, not in the
      character record: +0.500122 on the first and exactly +1 on the other
      seven. A ROM that does not carry them leaves every tap at unity rather
@@ -301,6 +316,8 @@ void reverb_reset(struct xp_reverb *rv)
     std::memset(rv->pre_delay_buf, 0,
                 rv->pre_delay_len * sizeof *rv->pre_delay_buf);
   rv->pre_delay_pos = 0;
+  rv->rest.resting = false;
+  rv->rest.quiet_frames = rv->eram_len;
 }
 
 void reverb_set_params(struct xp_reverb *rv, uint8_t level, uint8_t time,
@@ -434,6 +451,7 @@ void reverb_process(struct xp_reverb *rv, const float *send, float *stereo,
 {
   if (!rv || !rv->active || !send || !stereo || !rv->eram)
     return;
+  rv->rest.resting = false;
 
   /* Everything the frame loop reads is copied out first. The delay memory
      is written through a float pointer, which the compiler has to assume
@@ -585,6 +603,20 @@ void reverb_process(struct xp_reverb *rv, const float *send, float *stereo,
   rv->damp_state[0] = dampState[0];
   rv->damp_state[1] = dampState[1];
   rv->tank_return = tankReturn;
+}
+
+bool reverb_idle(struct xp_reverb *rv, const float *send, size_t frames)
+{
+  if (!rv || !rv->active || !send || !rv->eram)
+    return false;
+  if (!rest_through(&rv->rest, send, frames, rv->eram_len,
+                    [rv] { return stateIsZero(rv); }))
+    return false;
+  rv->eram_pos = (unsigned)ring_back(rv->eram_pos, frames, rv->eram_len);
+  if (rv->pre_delay_buf && rv->pre_delay_taps)
+    rv->pre_delay_pos =
+      ring_forward(rv->pre_delay_pos, frames, rv->pre_delay_len);
+  return true;
 }
 
 }}  // namespace EmuSC::Xp

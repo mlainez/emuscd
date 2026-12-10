@@ -4,6 +4,7 @@
 #include "output.h"
 
 #include "common/constants.h"
+#include "common/rest.h"
 #include "../common/dsp_kernels.h"
 
 #include <cmath>
@@ -371,6 +372,30 @@ void output_process(struct xp_output *out, float *stereo, size_t frames)
     stereo[k * 2 + 1] = accRight;
   }
   out->hold_pos = pos;
+}
+
+bool output_idle(struct xp_output *out, float *stereo, size_t frames)
+{
+  if (!out || !out->enabled || !stereo)
+    return false;
+  if (!all_zero(stereo, frames * 2u))
+    return false;
+  for (unsigned i = 0; i < out->sections; ++i) {
+    const struct xp_output_biquad *b = &out->section[i];
+    if (!all_zero(b->x1, 2) || !all_zero(b->x2, 2) || !all_zero(b->y1, 2) ||
+        !all_zero(b->y2, 2))
+      return false;
+  }
+  if (!all_zero(out->dc_x, 2) || !all_zero(out->dc_y, 2) ||
+      !all_zero(&out->hold_z[0][0], 2u * 2u * XP_OUTPUT_HOLD_TAPS))
+    return false;
+  /* Every sum in the hold starts from +0 and adds products of zeros, and
+     +0 plus a zero of either sign is +0. */
+  for (size_t i = 0; i < frames * 2u; ++i)
+    stereo[i] = 0.0f;
+  out->hold_pos =
+    (unsigned)ring_back(out->hold_pos, frames, XP_OUTPUT_HOLD_TAPS);
+  return true;
 }
 
 }}  // namespace EmuSC::Xp

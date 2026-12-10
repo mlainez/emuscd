@@ -93,6 +93,7 @@ bool delay_init(struct xp_delay *dl, double outputRate,
   if (!dl->buf)
     return false;
   dl->output_rate = outputRate;
+  dl->rest.quiet_frames = dl->len;
   dl->pre_in = 1.0f;
   dl->active = true;
   return true;
@@ -113,6 +114,8 @@ void delay_reset(struct xp_delay *dl)
   std::memset(dl->buf, 0, dl->len * sizeof *dl->buf);
   dl->pos = 0;
   dl->pre_state = 0.0f;
+  dl->rest.resting = false;
+  dl->rest.quiet_frames = dl->len;
 }
 
 bool delay_macro(const struct xp_rom *rom, uint8_t macro, uint8_t out[10])
@@ -195,6 +198,7 @@ void delay_process(struct xp_delay *dl, const float *send, float *stereo,
 {
   if (!dl || !dl->active || !dl->buf || !send || !stereo)
     return;
+  dl->rest.resting = false;
   /* the delay's own send into the reverb, `2*p` against 256 */
   float sendGain = (float)(2u * (unsigned)dl->reverb_send) / 256.0f;
   for (size_t k = 0; k < frames; ++k) {
@@ -216,6 +220,18 @@ void delay_process(struct xp_delay *dl, const float *send, float *stereo,
     if (toReverb)
       toReverb[k] += sendGain * 0.5f * (outL + outR);
   }
+}
+
+bool delay_idle(struct xp_delay *dl, const float *send, size_t frames)
+{
+  if (!dl || !dl->active || !dl->buf || !send)
+    return false;
+  if (!rest_through(&dl->rest, send, frames, dl->len, [dl] {
+        return dl->pre_state == 0.0f && all_zero(dl->buf, dl->len);
+      }))
+    return false;
+  dl->pos = ring_forward(dl->pos, frames, dl->len);
+  return true;
 }
 
 }}  // namespace EmuSC::Xp
