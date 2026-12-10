@@ -2,6 +2,7 @@
 #include "engine.h"
 
 #include "common/constants.h"
+#include "common/float_convert.h"
 #include "common/worker_pool.h"
 
 #include <cmath>
@@ -111,14 +112,12 @@ int32_t lfoPitchOffset(const struct xp_engine *engine,
      field's anchor, so the unit can be calibrated against a direct
      observable instead of a whole-song proxy. Off unless asked. */
   if (common) {
-    const char *scale = std::getenv("XP_COMMON_VIBRATO");
-    if (scale) {
-      double k = std::atof(scale);
-      if (k != 0.0)
-        cents += k * 47.0 / 317.0 * (double)common *
-          ((double)slot->component.lfo1.ramp.fade / 65535.0) *
-          ((double)slot->component.lfo1.output / 32767.0);
-    }
+    static const char *const scale = std::getenv("XP_COMMON_VIBRATO");
+    static const double k = scale ? std::atof(scale) : 0.0;
+    if (k != 0.0)
+      cents += k * 47.0 / 317.0 * (double)common *
+        ((double)slot->component.lfo1.ramp.fade / 65535.0) *
+        ((double)slot->component.lfo1.output / 32767.0);
   }
   /* The local oscillator's vibrato. Its field shares the matrix's units -
      both saturate at exactly 4032, which is `(127 * 127) >> 2` - so the
@@ -214,8 +213,19 @@ void updateSlotPitch(struct xp_engine *engine,
       lfoPitchOffset(engine, slot, note->part),
     pitch_envelope_sum(&slot->component.pitch_envelope,
                         &slot->component.pitch_release));
-  oscillator_set_step(&slot->component.oscillator,
-                       pitch_word_rate(word, engine->renderer->output_rate));
+  /* A voice without vibrato or a glide composes the same word period
+     after period, and the rate is a function of the word and the output
+     rate alone. */
+  const double outputRate = engine->renderer->output_rate;
+  struct xp_engine_pitch_rate *memo = engine->pitch_rates +
+    word % (sizeof engine->pitch_rates / sizeof engine->pitch_rates[0]);
+  if (memo->word != word || memo->output_rate != outputRate ||
+      !(outputRate > 0.0)) {
+    memo->word = word;
+    memo->output_rate = outputRate;
+    memo->rate = pitch_word_rate(word, outputRate);
+  }
+  oscillator_set_step(&slot->component.oscillator, memo->rate);
 }
 
 void freeNoteIfEmpty(struct xp_engine *engine, uint8_t noteIndex)
@@ -1572,18 +1582,31 @@ struct EngineSegment {
   size_t frames;
   double fractionStep;
   double periodFraction[XP_ENGINE_SEGMENT_FRAMES];
+  /* Filled only for a segment in which some slot's amplitude register is
+     still on its way to its target. */
   double staticGainProgress[XP_ENGINE_SEGMENT_FRAMES];
   /* The voices in the order the single-threaded loop visits them: the
      allocated slots ascending, then the stopping voices ascending. */
   unsigned slotCount;
+  unsigned voiceCount;
   uint8_t index[kSegmentVoices];
   struct VoiceBuses buses[kSegmentVoices];
   /* The frame each voice ran out at, or `frames` if it did not. */
   size_t end[kSegmentVoices];
   float gained[kSegmentVoices][XP_ENGINE_SEGMENT_FRAMES];
+  /* Where the segment's frames go, and how many frame ranges the sum is
+     cut into. */
+  float *stereo, *send, *chorusSend, *delaySend;
+  unsigned mixRanges;
+  /* The buses' running sums, a row each. */
+  float mix[5][XP_ENGINE_SEGMENT_FRAMES];
 };
 
 namespace {
+
+/* Voice-frames in a segment from which the sum is worth handing to the
+   pool: below it, waking the workers costs more than the sum does. */
+constexpr size_t kPooledMixWork = 8192;
 
 EngineSegment *newSegment()
 {
@@ -1595,37 +1618,165 @@ void deleteSegment(EngineSegment *segment)
   delete segment;
 }
 
+/* The filter over a voice's frames of the segment, in place. */
+inline void filterSegment(const struct xp_renderer *renderer,
+                          struct xp_render_component *component,
+                          const double *periodFraction, float *samples,
+                          size_t count)
+{
+  if (renderer->tvf_audio_transfer == tvf_audio_process_provisional)
+    tvf_audio_process_block_provisional(
+      renderer->tvf_audio_user, &component->tvf_audio, &component->tvf,
+      periodFraction, samples, count);
+  else if (renderer->tvf_audio_transfer)
+    for (size_t i = 0; i < count; ++i)
+      samples[i] = renderer->tvf_audio_transfer(
+        renderer->tvf_audio_user, &component->tvf_audio, &component->tvf,
+        periodFraction[i], samples[i]);
+}
+
+/* slotFrame over a segment, a stage at a time instead of a frame at a
+   time: no stage reads what a later one writes, so each frame sees the
+   same arithmetic in the same order. */
+size_t slotSegment(const EngineSegment *segment, struct xp_engine_slot *slot,
+                   float *gained)
+{
+  const struct xp_engine *engine = segment->engine;
+  struct xp_render_component *component = &slot->component;
+  if (!component->active)
+    return 0;
+  const size_t count =
+    oscillator_render(&component->oscillator, gained, segment->frames);
+  if (component->oscillator.ended)
+    component->active = false;
+  if (!count)
+    return 0;
+  filterSegment(engine->renderer, component, segment->periodFraction, gained,
+                count);
+  uint32_t envelope[XP_ENGINE_SEGMENT_FRAMES];
+  tva_envelope_render_block_q17(&engine->renderer->rom, &component->envelope,
+                                segment->periodFraction,
+                                segment->fractionStep, count, envelope);
+  const float lfo = slot->lfo_amplitude_gain;
+  const float note = engine->notes[slot->note].provisional_gain;
+  if (component->static_gain_current_q17 == component->static_gain_q17) {
+    /* A register standing on its target: the glide adds a progress times
+       an exact zero to it. */
+    const float staticGain =
+      xp_uint32_to_float(component->static_gain_current_q17) / 131072.0f;
+    for (size_t i = 0; i < count; ++i)
+      gained[i] = gained[i] * staticGain *
+        (xp_uint32_to_float(envelope[i]) / 131072.0f) * lfo * note;
+  } else {
+    for (size_t i = 0; i < count; ++i) {
+      const float staticGain = xp_uint32_to_float(
+        xp_render_static_gain_q17_from_progress(
+          component, segment->staticGainProgress[i])) / 131072.0f;
+      gained[i] = gained[i] * staticGain *
+        (xp_uint32_to_float(envelope[i]) / 131072.0f) * lfo * note;
+    }
+  }
+  return count;
+}
+
+/* stopFrame over a segment, likewise. */
+size_t stopSegment(const EngineSegment *segment,
+                   struct xp_engine_stopping *stop, float *gained)
+{
+  const struct xp_engine *engine = segment->engine;
+  struct xp_render_component *component = &stop->component;
+  if (!component->active)
+    return 0;
+  /* The register first: the frame it arrives at zero on is one the
+     oscillator is not stepped for. */
+  uint32_t registerQ17[XP_ENGINE_SEGMENT_FRAMES];
+  double periods = stop->periods;
+  size_t live = 0;
+  for (; live < segment->frames; ++live) {
+    registerQ17[live] = xp_render_static_gain_q17(component, periods);
+    if (!registerQ17[live])
+      break;
+    periods += kXpControlTimerHz /
+      (engine->renderer->output_rate * kXpControlPeriodClocks);
+  }
+  const size_t count =
+    oscillator_render(&component->oscillator, gained, live);
+  if (component->oscillator.ended)
+    component->active = false;
+  /* A voice that came up short of the segment is released at that frame,
+     and its clock with it. */
+  stop->periods = periods;
+  filterSegment(engine->renderer, component, segment->periodFraction, gained,
+                count);
+  for (size_t i = 0; i < count; ++i)
+    gained[i] = gained[i] * (xp_uint32_to_float(registerQ17[i]) / 131072.0f) *
+      stop->gain;
+  return count;
+}
+
 void renderSegmentVoice(void *context, unsigned v)
 {
   EngineSegment *segment = (EngineSegment *)context;
-  const struct xp_engine *engine = segment->engine;
-  float *gained = segment->gained[v];
-  /* Nothing reads these: a tapped engine renders frame by frame. */
-  struct FrameTaps taps = {};
-  size_t f = 0;
-  if (v < segment->slotCount) {
-    struct xp_engine_slot *slot = segment->engine->slots + segment->index[v];
-    for (; f < segment->frames; ++f)
-      if (!slotFrame(engine, slot, segment->periodFraction[f],
-                     segment->fractionStep, segment->staticGainProgress[f],
-                     &taps, gained + f))
-        break;
-  } else {
-    struct xp_engine_stopping *stop =
-      segment->engine->stopping + segment->index[v];
-    for (; f < segment->frames; ++f)
-      if (!stopFrame(engine, stop, segment->periodFraction[f], &taps,
-                     gained + f))
-        break;
+  struct xp_engine *engine = segment->engine;
+  segment->end[v] = v < segment->slotCount
+    ? slotSegment(segment, engine->slots + segment->index[v],
+                  segment->gained[v])
+    : stopSegment(segment, engine->stopping + segment->index[v],
+                  segment->gained[v]);
+}
+
+/* The segment's voices summed into its buses over one range of its
+   frames. Each frame's sum takes the voices in their order, as the frame
+   loop's does, so it is the same sum; a frame belongs to one range, so the
+   ranges can be summed in any order or at once. */
+void mixSegmentRange(void *context, unsigned range)
+{
+  EngineSegment *segment = (EngineSegment *)context;
+  const size_t from = segment->frames * range / segment->mixRanges;
+  const size_t to = segment->frames * (range + 1) / segment->mixRanges;
+  float *left = segment->mix[0], *right = segment->mix[1];
+  float *reverb = segment->mix[2], *chorus = segment->mix[3];
+  float *delay = segment->mix[4];
+  for (size_t f = from; f < to; ++f)
+    left[f] = right[f] = reverb[f] = chorus[f] = delay[f] = 0.0f;
+  for (unsigned v = 0; v < segment->voiceCount; ++v) {
+    const struct VoiceBuses buses = segment->buses[v];
+    const float *gained = segment->gained[v];
+    const size_t end = segment->end[v] < to ? segment->end[v] : to;
+    for (size_t f = from; f < end; ++f)
+      left[f] += gained[f] * buses.left;
+    for (size_t f = from; f < end; ++f)
+      right[f] += gained[f] * buses.right;
+    if (buses.reverb)
+      for (size_t f = from; f < end; ++f)
+        reverb[f] += gained[f] * buses.reverbGain;
+    if (buses.delay)
+      for (size_t f = from; f < end; ++f)
+        delay[f] += gained[f] * buses.delayGain;
+    if (buses.chorus)
+      for (size_t f = from; f < end; ++f)
+        chorus[f] += gained[f] * buses.chorusGain;
   }
-  segment->end[v] = f;
+  for (size_t f = from; f < to; ++f) {
+    segment->stereo[f * 2] = left[f];
+    segment->stereo[f * 2 + 1] = right[f];
+  }
+  if (segment->send)
+    std::memcpy(segment->send + from, reverb + from,
+                (to - from) * sizeof(float));
+  if (segment->chorusSend)
+    std::memcpy(segment->chorusSend + from, chorus + from,
+                (to - from) * sizeof(float));
+  if (segment->delaySend)
+    std::memcpy(segment->delaySend + from, delay + from,
+                (to - from) * sizeof(float));
 }
 
 /* Each voice through a whole segment before the next voice, rather than
    every voice through one frame before the next frame: the same arithmetic
    in the same order per voice, with each voice's state kept in cache for
-   the length of the segment. That is worth a tenth of the SC-88's time on
-   one core, and it is what lets the voices be spread across a pool. */
+   the length of the segment and each stage of it a loop of its own. That
+   is what lets the voices be spread across a pool. */
 void renderSegments(struct xp_engine *engine, float *stereo, float *send,
                     float *chorusSend, float *delaySend, size_t frames,
                     double fractionStep)
@@ -1645,24 +1796,30 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
     for (;;) {
       segment->periodFraction[n] =
         engine->scheduler_clocks / kXpControlPeriodClocks;
-      segment->staticGainProgress[n] =
-        xp_static_gain_progress(segment->periodFraction[n]);
       ++n;
       if (done + n >= frames || n >= XP_ENGINE_SEGMENT_FRAMES)
         break;
       double clocks = engine->scheduler_clocks + clockStep;
-      if ((unsigned)(clocks / kXpControlPeriodClocks))
+      /* runScheduler's own test, the whole periods in the clock, without
+         its division: a clock short of one period divides to less than
+         one, and one at or past it to at least one. */
+      if (clocks >= kXpControlPeriodClocks)
         break;
       engine->scheduler_clocks = clocks;
     }
     segment->frames = n;
 
     unsigned count = 0;
+    bool gliding = false;
     for (unsigned k = 0; k < engine->active_slot_count; ++k, ++count) {
+      const struct xp_engine_slot *slot =
+        engine->slots + engine->active_slots[k];
       segment->index[count] = engine->active_slots[k];
-      slotBuses(engine, engine->slots + engine->active_slots[k],
-                send != nullptr, chorusSend != nullptr,
+      slotBuses(engine, slot, send != nullptr, chorusSend != nullptr,
                 delaySend != nullptr, segment->buses + count);
+      if (slot->component.static_gain_current_q17 !=
+          slot->component.static_gain_q17)
+        gliding = true;
     }
     segment->slotCount = count;
     for (unsigned i = 0; i < XP_ENGINE_STOPPING_COUNT; ++i) {
@@ -1674,6 +1831,11 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
                 segment->buses + count);
       ++count;
     }
+    segment->voiceCount = count;
+    if (gliding)
+      for (size_t f = 0; f < n; ++f)
+        segment->staticGainProgress[f] =
+          xp_static_gain_progress(segment->periodFraction[f]);
 
     if (engine->pool)
       engine->pool->run(count, renderSegmentVoice, segment);
@@ -1681,12 +1843,16 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
       for (unsigned v = 0; v < count; ++v)
         renderSegmentVoice(segment, v);
 
-    for (size_t f = 0; f < n; ++f) {
-      struct FrameMix mix = {};
-      for (unsigned v = 0; v < count; ++v)
-        if (f < segment->end[v])
-          mixVoice(&mix, segment->buses + v, segment->gained[v][f]);
-      storeFrame(&mix, stereo, send, chorusSend, delaySend, done + f);
+    segment->stereo = stereo + done * 2;
+    segment->send = send ? send + done : nullptr;
+    segment->chorusSend = chorusSend ? chorusSend + done : nullptr;
+    segment->delaySend = delaySend ? delaySend + done : nullptr;
+    if (engine->pool && (size_t)count * n >= kPooledMixWork) {
+      segment->mixRanges = engine->pool->threads();
+      engine->pool->run(segment->mixRanges, mixSegmentRange, segment);
+    } else {
+      segment->mixRanges = 1;
+      mixSegmentRange(segment, 0);
     }
     /* The voices that ran out, handed back in the order the frame loop
        below hands them back: by frame, and within a frame the slots before

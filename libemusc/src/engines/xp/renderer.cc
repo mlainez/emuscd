@@ -12,6 +12,54 @@ namespace EmuSC { namespace Xp {
 
 namespace {
 
+bool sameDescriptor(const struct xp_wave_descriptor *a,
+                    const struct xp_wave_descriptor *b)
+{
+  return a->bank_select == b->bank_select && a->address_a == b->address_a &&
+    a->base_pitch_correction == b->base_pitch_correction &&
+    a->root_key == b->root_key && a->address_b == b->address_b &&
+    a->control == b->control && a->address_c == b->address_c &&
+    a->alternate_pitch_correction == b->alternate_pitch_correction &&
+    a->start_offset == b->start_offset && a->state_a == b->state_a;
+}
+
+/* wave_loop_reads_double, which transforms the whole loop, answered from
+   the renderer's memo wherever this descriptor's decode has been asked
+   before. The decode of a descriptor is a function of the descriptor and
+   the bank it names, so the key is everything the predicate reads. */
+bool loopReadsDouble(const struct xp_renderer *renderer, const int32_t *pcm,
+                     size_t count, uint32_t baseAddress,
+                     const struct xp_wave_descriptor *descriptor)
+{
+  struct xp_loop_read_memo *memo = renderer->loop_reads;
+  struct xp_loop_read *entry = nullptr;
+  if (memo) {
+    const size_t slots = sizeof memo->entries / sizeof memo->entries[0];
+    size_t at = (descriptor->address_b ^ (descriptor->address_b >> 7) ^
+                 ((uint32_t)descriptor->bank_select << 5)) % slots;
+    for (size_t probe = 0; probe < 8; ++probe, at = (at + 1) % slots) {
+      entry = memo->entries + at;
+      if (!entry->used)
+        break;
+      if (entry->base_address == baseAddress && entry->count == count &&
+          sameDescriptor(&entry->descriptor, descriptor))
+        return entry->reads_double;
+      entry = nullptr;
+    }
+  }
+  const bool readsDouble = wave_loop_reads_double(
+    xp_profile(&renderer->rom), pcm, count, baseAddress, descriptor);
+  if (entry) {
+    entry->descriptor = *descriptor;
+    entry->base_address = baseAddress;
+    entry->count = count;
+    entry->reads_double = readsDouble;
+    entry->used = true;
+  }
+  return readsDouble;
+}
+
+
 uint16_t be16(const uint8_t *p)
 {
   return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
@@ -315,10 +363,9 @@ bool noteOnTone(const struct xp_renderer *renderer,
        gaps it sits in the middle of, and the standing of the claim.  It is
        applied to the static word, so the per-period recomposition carries it
        for the life of the note. */
-    if (wave_loop_reads_double(xp_profile(&renderer->rom),
-                                renderComponent->pcm24,
-                                renderComponent->pcm_count, pcmBase,
-                                &zone.descriptor)) {
+    if (loopReadsDouble(renderer, renderComponent->pcm24,
+                        renderComponent->pcm_count, pcmBase,
+                        &zone.descriptor)) {
       pitchWord += kXpPitchUnitsPerOctave;
       if (pitchWord > kXpPitchSaturation)
         pitchWord = kXpPitchSaturation;
@@ -568,6 +615,8 @@ bool renderer_init(struct xp_renderer *renderer, const uint8_t *controlRom,
   renderer->tva_controls.secondary_decay = 64;
   renderer->wave_cache =
     (struct xp_wave_cache *)std::calloc(1, sizeof *renderer->wave_cache);
+  renderer->loop_reads = (struct xp_loop_read_memo *)std::calloc(
+    1, sizeof *renderer->loop_reads);
   return true;
 }
 
@@ -578,6 +627,8 @@ void renderer_destroy(struct xp_renderer *renderer)
   wave_cache_clear(renderer->wave_cache);
   std::free(renderer->wave_cache);
   renderer->wave_cache = nullptr;
+  std::free(renderer->loop_reads);
+  renderer->loop_reads = nullptr;
 }
 
 void renderer_set_pan(struct xp_renderer *renderer,

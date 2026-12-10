@@ -8,6 +8,7 @@
 #error "this test is assertion-driven; NDEBUG compiles it away"
 #endif
 #include <cmath>
+#include <cstring>
 
 using namespace EmuSC::Xp;
 
@@ -145,8 +146,109 @@ static void short_loop_wrap(void)
               115.65092) < 1e-3);
 }
 
+/* oscillator_render is oscillator_next called `count` times: the same
+   samples bit for bit, the same count where the note runs out, and the
+   same accumulator afterwards - for every loop type and wrap rule, at
+   rates below, at and above one sample a sample and past a whole loop a
+   sample, on zones whose decoded data stops short of the taps on either
+   side, with the rate changed between calls as a control period changes
+   it, and cut into calls of every length. */
+static void render_matches_next(void)
+{
+  static const enum xp_wave_loop_type modes[] = {
+    XP_WAVE_FORWARD_ONE_SHOT, XP_WAVE_REVERSE_ONE_SHOT, XP_WAVE_FORWARD_LOOP,
+    XP_WAVE_PING_PONG_LOOP
+  };
+  static const enum xp_fractional_wrap wraps[] = {
+    XP_WRAP_FULL_CARRY, XP_WRAP_FULL_RESET, XP_WRAP_FRACTION_ONLY
+  };
+  /* start, loop, end: a long zone, a loop from the zone's own start, a
+     loop of four samples, a loop of one. */
+  static const uint32_t zones[][3] = {
+    {1000, 1400, 1999}, {1000, 1000, 1300}, {1000, 1090, 1093},
+    {1000, 1050, 1050}, {1000, 1003, 1040}
+  };
+  static const uint32_t words[] = {
+    0x30000, 0x364a6, 0x37f78, 0x38000, 0x3a123, 0x3c000, 0x44000, 0x50000
+  };
+  static const size_t cuts[] = {1, 3, 64, 353, 512};
+  static int32_t pcm[1200];
+  static float stepped[6000], rendered[6000];
+  uint32_t seed = 99;
+  unsigned cases = 0, ended = 0;
+  for (size_t i = 0; i < sizeof pcm / sizeof pcm[0]; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    pcm[i] = (int32_t)(seed >> 8) - 8388608;
+  }
+  for (enum xp_wave_loop_type mode : modes)
+    for (enum xp_fractional_wrap wrap : wraps)
+      for (const uint32_t *zone : zones)
+        /* The decode from two frames before the zone, from its first
+           frame, and - for the forward types - from its loop point. */
+        for (int lead = 0; lead < 3; ++lead)
+          for (uint32_t word : words)
+            for (size_t cut : cuts) {
+              struct xp_wave_registers registers = {0, zone[0], zone[1],
+                                                    zone[2], 0, 0x18};
+              struct xp_oscillator one, many;
+              uint32_t base = lead == 0 ? zone[0] - 2 : zone[0];
+              size_t count = zone[2] - base + (lead == 2 ? 1 : 3);
+              const size_t total = sizeof stepped / sizeof stepped[0];
+              size_t made = 0, wanted = total;
+              if (mode == XP_WAVE_REVERSE_ONE_SHOT) {
+                registers.start = zone[2];
+                registers.end = zone[0];
+                base = zone[0] - (lead == 0 ? 2 : 0);
+                count = zone[2] - base + (lead == 2 ? 1 : 3);
+              }
+              assert(base >= 998 && base - 998 + count <= 1200);
+              if (!oscillator_init(&SC88_PROFILE, &one, pcm + (base - 998),
+                                   count, base, &registers, mode, word,
+                                   44100.0, wrap))
+                continue;
+              assert(oscillator_init(&SC88_PROFILE, &many, pcm + (base - 998),
+                                     count, base, &registers, mode, word,
+                                     44100.0, wrap));
+              for (size_t i = 0; i < total; ++i) {
+                if (i == 2000) {
+                  oscillator_set_step(&one, pitch_word_rate(word + 77, 44100.0));
+                }
+                if (!oscillator_next(&one, stepped + i)) {
+                  wanted = i;
+                  break;
+                }
+              }
+              while (made < total) {
+                size_t ask = total - made < cut ? total - made : cut;
+                /* The rate changes where the stepped one's did. */
+                if (made < 2000 && made + ask > 2000)
+                  ask = 2000 - made;
+                if (made == 2000)
+                  oscillator_set_step(&many,
+                                      pitch_word_rate(word + 77, 44100.0));
+                const size_t got = oscillator_render(&many, rendered + made, ask);
+                assert(got <= ask);
+                made += got;
+                if (got < ask)
+                  break;
+              }
+              assert(made == wanted);
+              assert(!memcmp(stepped, rendered, made * sizeof(float)));
+              assert(one.ended == many.ended && one.initial == many.initial &&
+                     one.phase == many.phase &&
+                     one.phase_fixed == many.phase_fixed);
+              ++cases;
+              if (wanted < total)
+                ++ended;
+            }
+  /* Both kinds of note were in it: ones that ran out and ones that
+     looped for the whole of it. */
+  assert(cases > 1000 && ended > 100 && ended < cases);
+}
+
 int main()
 {
+  render_matches_next();
   const int32_t pcm[] = {8, 9, 10, 11, 12};
   /* The same five addresses, cut the way the wave ROM cuts a loop: the
      deltas from address_b to address_c sum to zero, so x[b-1] == x[c].

@@ -193,6 +193,22 @@ uint32_t tva_envelope_linear_q17(const struct xp_rom *rom,
 uint32_t tva_envelope_render_q17(const struct xp_rom *rom,
   struct xp_tva_envelope *envelope, double periodFraction,
   double fractionStep);
+/* `count` consecutive tva_envelope_render_q17 values, bit for bit, at the
+ * fractions given - one per output sample, `fractionStep` apart.
+ *
+ * Without EMUSC_LEGACY_DSP_FAST an exponential stage's samples come from a
+ * recurrence instead of one exp() each, and every one of them that the
+ * recurrence could round differently from the closed form is the closed
+ * form's own: see the bound in tva.cc. */
+void tva_envelope_render_block_q17(const struct xp_rom *rom,
+  struct xp_tva_envelope *envelope, const double *periodFractions,
+  double fractionStep, size_t count, uint32_t *out);
+/* The same with the distance from a rounding boundary inside which the
+ * closed form is used given by the caller rather than by tva.cc, for the
+ * test that shows that distance is what the equality rests on. */
+void tva_envelope_render_block_margin_q17(const struct xp_rom *rom,
+  struct xp_tva_envelope *envelope, const double *periodFractions,
+  double fractionStep, size_t count, uint32_t *out, double margin);
 void tva_envelope_freeze(const struct xp_rom *rom,
                           struct xp_tva_envelope *envelope,
                           double periodFraction);
