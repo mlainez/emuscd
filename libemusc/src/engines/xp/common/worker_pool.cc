@@ -8,8 +8,11 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
-#if defined(__linux__)
+#if defined(__unix__) || defined(__APPLE__)
+#define EMUSC_POOL_PTHREADS
 #include <pthread.h>
+#endif
+#if defined(__linux__)
 #include <sched.h>
 #include <unistd.h>
 #endif
@@ -22,6 +25,82 @@ namespace EmuSC { namespace Xp {
 
 #ifdef EMUSC_RENDER_THREADS
 
+namespace {
+
+/* One joinable thread. With pthreads it runs on a stack of kStackBytes
+   instead of the process default, which on Linux is 8 MiB per thread: address
+   space a 32-bit host has little of and, once the host has called
+   mlockall(), resident memory. The jobs and tasks these threads run keep
+   their buffers on the heap: a pool thread and the background thread each
+   reach under 20 KiB of stack, thread-local storage included, rendering
+   either XP device. */
+class PoolThread {
+public:
+  static const size_t kStackBytes = 256u * 1024u;
+
+  bool start(void (*entry)(void *), void *argument)
+  {
+    _entry = entry;
+    _argument = argument;
+#ifdef EMUSC_POOL_PTHREADS
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0)
+      return false;
+    pthread_attr_setstacksize(&attr, kStackBytes);
+    _started = pthread_create(&_thread, &attr, &PoolThread::enter, this) == 0;
+    pthread_attr_destroy(&attr);
+#else
+    try {
+      _thread = std::thread([this] { _entry(_argument); });
+      _started = true;
+    } catch (...) {
+      _started = false;
+    }
+#endif
+    return _started;
+  }
+
+  void join()
+  {
+    if (!_started)
+      return;
+#ifdef EMUSC_POOL_PTHREADS
+    pthread_join(_thread, nullptr);
+#else
+    _thread.join();
+#endif
+    _started = false;
+  }
+
+#if defined(__linux__)
+  void pin(unsigned cpu)
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    pthread_setaffinity_np(_thread, sizeof set, &set);
+  }
+#endif
+
+private:
+#ifdef EMUSC_POOL_PTHREADS
+  static void *enter(void *self)
+  {
+    PoolThread *t = static_cast<PoolThread *>(self);
+    t->_entry(t->_argument);
+    return nullptr;
+  }
+  pthread_t _thread;
+#else
+  std::thread _thread;
+#endif
+  void (*_entry)(void *) = nullptr;
+  void *_argument = nullptr;
+  bool _started = false;
+};
+
+}  // namespace
+
 /* One run() is a generation. A worker takes part in a generation only while
    it is open, and run() closes it and waits for every worker that joined to
    leave before returning, so no worker can still be drawing indices from one
@@ -29,7 +108,7 @@ namespace EmuSC { namespace Xp {
 struct WorkerPool::Shared {
   std::mutex mutex;
   std::condition_variable wake;
-  std::thread workers[kMaxThreads];
+  PoolThread workers[kMaxThreads];
   unsigned workerCount = 0;
   bool quit = false;
   bool open = false;
@@ -61,6 +140,8 @@ struct WorkerPool::Shared {
       remaining.fetch_sub(1u, std::memory_order_release);
     }
   }
+
+  static void enter(void *self) { static_cast<Shared *>(self)->loop(); }
 
   void loop()
   {
@@ -139,19 +220,11 @@ WorkerPool::WorkerPool(unsigned threads, const unsigned *workerCpus,
   _shared->mxcsr = _mm_getcsr();
 #endif
   for (unsigned i = 0; i + 1 < threads; ++i) {
-    try {
-      _shared->workers[i] = std::thread([s = _shared] { s->loop(); });
-    } catch (...) {
+    if (!_shared->workers[i].start(&Shared::enter, _shared))
       break;
-    }
 #if defined(__linux__)
-    if (workerCpus && i < workerCpuCount && workerCpus[i] < CPU_SETSIZE) {
-      cpu_set_t set;
-      CPU_ZERO(&set);
-      CPU_SET(workerCpus[i], &set);
-      pthread_setaffinity_np(_shared->workers[i].native_handle(), sizeof set,
-                             &set);
-    }
+    if (workerCpus && i < workerCpuCount && workerCpus[i] < CPU_SETSIZE)
+      _shared->workers[i].pin(workerCpus[i]);
 #endif
     ++_shared->workerCount;
   }
@@ -210,7 +283,7 @@ void WorkerPool::run(unsigned count, Job job, void *context)
 struct BackgroundWorker::Shared {
   std::mutex mutex;
   std::condition_variable wake;
-  std::thread thread;
+  PoolThread thread;
   bool quit = false;
   Task task;
   void *context;
@@ -220,6 +293,8 @@ struct BackgroundWorker::Shared {
   /* The lock callers share with the task; separate from `mutex` so that
      posting never waits on a task in progress. */
   std::mutex data;
+
+  static void enter(void *self) { static_cast<Shared *>(self)->loop(); }
 
   void loop()
   {
@@ -254,9 +329,7 @@ BackgroundWorker::BackgroundWorker(Task task, void *context)
 {
   _shared->task = task;
   _shared->context = context;
-  try {
-    _shared->thread = std::thread([s = _shared] { s->loop(); });
-  } catch (...) {
+  if (!_shared->thread.start(&Shared::enter, _shared)) {
     delete _shared;
     _shared = nullptr;
   }

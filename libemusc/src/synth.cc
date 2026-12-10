@@ -166,7 +166,9 @@ void Synth::set_render_threads(unsigned threads,
     Xp::device_set_worker_pool(_xpDevice, nullptr);
   delete _renderPool;
   _renderPool = nullptr;
-  if (threads == 1)
+  // Only the XP engine divides its work; for any other device the pool's
+  // threads would never be given a job.
+  if (threads == 1 || !_ctrlRom.uses_xp_engine())
     return;
   Xp::WorkerPool *pool = new Xp::WorkerPool(
     threads, workerCpus.data(), (unsigned) workerCpus.size());
