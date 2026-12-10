@@ -4,6 +4,7 @@
 #include "common/worker_pool.h"
 
 #include <cassert>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -57,21 +58,78 @@ struct Guard {
   }
 };
 
+unsigned keyBucket(const uint8_t *bank, uint32_t first, uint32_t last)
+{
+  uint32_t h = first * UINT32_C(2654435761) ^ last * UINT32_C(40503) ^
+    (uint32_t)((uintptr_t)bank >> 12);
+  return (h ^ h >> 16) & (XP_WAVE_CACHE_BUCKETS - 1);
+}
+
+unsigned pcmBucket(const int32_t *pcm)
+{
+  uintptr_t p = (uintptr_t)pcm >> 4;
+  return (unsigned)(p ^ p >> 8 ^ p >> 16) & (XP_WAVE_CACHE_BUCKETS - 1);
+}
+
 struct xp_wave_cache_entry *findEntry(struct xp_wave_cache *cache,
                                       const uint8_t *bank, uint32_t first,
                                       uint32_t last)
 {
-  for (unsigned i = 0; i < XP_WAVE_CACHE_ENTRIES; ++i) {
-    struct xp_wave_cache_entry *entry = cache->entries + i;
-    if (entry->pcm && entry->bank == bank && entry->base == first &&
-        entry->last == last)
+  for (unsigned at = cache->by_key[keyBucket(bank, first, last)]; at;) {
+    struct xp_wave_cache_entry *entry = cache->entries + (at - 1u);
+    if (entry->bank == bank && entry->base == first && entry->last == last)
       return entry;
+    at = entry->key_next;
   }
   return nullptr;
 }
 
-/* Frees unreferenced entries, least recently used first, until the cache
-   is within its byte budget or nothing unreferenced is left. */
+struct xp_wave_cache_entry *findBuffer(struct xp_wave_cache *cache,
+                                       const int32_t *pcm)
+{
+  for (unsigned at = cache->by_pcm[pcmBucket(pcm)]; at;) {
+    struct xp_wave_cache_entry *entry = cache->entries + (at - 1u);
+    if (entry->pcm == pcm)
+      return entry;
+    at = entry->pcm_next;
+  }
+  return nullptr;
+}
+
+/* Puts an entry whose key and buffer have just been set on both chains. */
+void chain(struct xp_wave_cache *cache, struct xp_wave_cache_entry *entry)
+{
+  const uint16_t self = (uint16_t)(entry - cache->entries + 1);
+  uint16_t *key =
+    cache->by_key + keyBucket(entry->bank, entry->base, entry->last);
+  uint16_t *pcm = cache->by_pcm + pcmBucket(entry->pcm);
+  entry->key_next = *key;
+  *key = self;
+  entry->pcm_next = *pcm;
+  *pcm = self;
+}
+
+/* Takes an occupied entry off both chains, before its key or buffer
+   changes. */
+void unchain(struct xp_wave_cache *cache, struct xp_wave_cache_entry *entry)
+{
+  const uint16_t self = (uint16_t)(entry - cache->entries + 1);
+  uint16_t *at =
+    cache->by_key + keyBucket(entry->bank, entry->base, entry->last);
+  while (*at && *at != self)
+    at = &cache->entries[*at - 1u].key_next;
+  if (*at)
+    *at = entry->key_next;
+  at = cache->by_pcm + pcmBucket(entry->pcm);
+  while (*at && *at != self)
+    at = &cache->entries[*at - 1u].pcm_next;
+  if (*at)
+    *at = entry->pcm_next;
+  entry->key_next = entry->pcm_next = 0;
+}
+
+/* Lets unreferenced entries go, least recently used first, until the
+   cache is within its byte budget or nothing unreferenced is left. */
 void trimToBudget(struct xp_wave_cache *cache)
 {
   while (cache->bytes > XP_WAVE_CACHE_BYTES) {
@@ -85,9 +143,54 @@ void trimToBudget(struct xp_wave_cache *cache)
     if (!oldest)
       return;
     cache->bytes -= oldest->count * sizeof *oldest->pcm;
+    unchain(cache, oldest);
     std::free(oldest->pcm);
     std::memset(oldest, 0, sizeof *oldest);
   }
+}
+
+/* The entry a new decode may take: an empty one, else the least recently
+   used unreferenced one, else none.
+
+   LIFETIME INVARIANT: an entry with live references is never chosen for
+   replacement. A voice reads its PCM until it releases it, and several
+   voices can hold the same entry at once, so replacing a referenced entry
+   frees memory a sounding voice is still reading. */
+struct xp_wave_cache_entry *chooseVictim(struct xp_wave_cache *cache)
+{
+  struct xp_wave_cache_entry *victim = nullptr;
+  for (unsigned i = 0; i < XP_WAVE_CACHE_ENTRIES; ++i) {
+    struct xp_wave_cache_entry *entry = cache->entries + i;
+    if (!entry->pcm)
+      return entry;
+    if (entry->refs == 0 &&
+        (!victim || entry->last_use < victim->last_use))
+      victim = entry;
+  }
+  return victim;
+}
+
+/* Gives `victim` to a fresh decode holding `refs` references. */
+void install(struct xp_wave_cache *cache, struct xp_wave_cache_entry *victim,
+             int32_t *fresh, const uint8_t *bank, uint32_t base,
+             uint32_t last, size_t count, unsigned refs)
+{
+  assert(victim->refs == 0);
+  if (victim->pcm) {
+    cache->bytes -= victim->count * sizeof *victim->pcm;
+    unchain(cache, victim);
+    std::free(victim->pcm);
+  }
+  cache->bytes += count * sizeof *fresh;
+  victim->pcm = fresh;
+  victim->bank = bank;
+  victim->base = base;
+  victim->last = last;
+  victim->count = count;
+  victim->refs = refs;
+  victim->last_use = ++cache->clock;
+  chain(cache, victim);
+  trimToBudget(cache);
 }
 
 }  // namespace
@@ -113,32 +216,15 @@ bool wave_cache_acquire(struct xp_wave_cache *cache,
 
   Guard guard(cache);
   const uint32_t first = desc->address_a & ~UINT32_C(0x0f);
-  struct xp_wave_cache_entry *victim = nullptr;
-  for (unsigned i = 0; i < XP_WAVE_CACHE_ENTRIES; ++i) {
-    struct xp_wave_cache_entry *entry = cache->entries + i;
-    if (!entry->pcm) {
-      if (!victim || victim->pcm)
-        victim = entry;
-      continue;
-    }
-    if (entry->bank == bank && entry->base == first &&
-        entry->last == desc->address_c) {
-      ++entry->refs;
-      entry->last_use = ++cache->clock;
-      *pcm = entry->pcm;
-      *base = entry->base;
-      *count = entry->count;
-      return true;
-    }
-    /* LIFETIME INVARIANT: an entry with live references is never chosen
-       for replacement. A voice reads its PCM until it releases it, and
-       several voices can hold the same entry at once, so replacing a
-       referenced entry frees memory a sounding voice is still reading.
-       Only an unreferenced entry - the least recently used one - may go;
-       an empty entry is preferred over any occupied one. */
-    if (entry->refs == 0 &&
-        (!victim || (victim->pcm && entry->last_use < victim->last_use)))
-      victim = entry;
+  struct xp_wave_cache_entry *entry =
+    findEntry(cache, bank, first, desc->address_c);
+  if (entry) {
+    ++entry->refs;
+    entry->last_use = ++cache->clock;
+    *pcm = entry->pcm;
+    *base = entry->base;
+    *count = entry->count;
+    return true;
   }
 
   uint32_t decodedBase;
@@ -147,24 +233,13 @@ bool wave_cache_acquire(struct xp_wave_cache *cache,
                              &decodedCount);
   if (!fresh)
     return false;
-  if (victim) {
-    assert(victim->refs == 0);
-    if (victim->pcm)
-      cache->bytes -= victim->count * sizeof *victim->pcm;
-    std::free(victim->pcm);
-    cache->bytes += decodedCount * sizeof *fresh;
-    victim->pcm = fresh;
-    victim->bank = bank;
-    victim->base = decodedBase;
-    victim->last = desc->address_c;
-    victim->count = decodedCount;
-    victim->refs = 1;
-    victim->last_use = ++cache->clock;
-    trimToBudget(cache);
-  }
   /* With no victim every entry is referenced: `fresh` stays private to
      this caller and wave_cache_release frees it, since no entry holds
      it. */
+  struct xp_wave_cache_entry *victim = chooseVictim(cache);
+  if (victim)
+    install(cache, victim, fresh, bank, decodedBase, desc->address_c,
+            decodedCount, 1u);
   *pcm = fresh;
   *base = decodedBase;
   *count = decodedCount;
@@ -192,36 +267,15 @@ bool wave_cache_prefetch(struct xp_wave_cache *cache,
     return false;
   Guard guard(cache);
   /* A note may have asked for it while it was decoding. */
-  struct xp_wave_cache_entry *victim = nullptr;
-  bool present = findEntry(cache, bank, first, desc->address_c) != nullptr;
-  if (!present) {
-    for (unsigned i = 0; i < XP_WAVE_CACHE_ENTRIES; ++i) {
-      struct xp_wave_cache_entry *entry = cache->entries + i;
-      if (!entry->pcm) {
-        victim = entry;
-        break;
-      }
-      if (entry->refs == 0 &&
-          (!victim || entry->last_use < victim->last_use))
-        victim = entry;
-    }
-  }
+  struct xp_wave_cache_entry *victim =
+    findEntry(cache, bank, first, desc->address_c)
+      ? nullptr : chooseVictim(cache);
   if (!victim) {
     std::free(fresh);
     return false;
   }
-  if (victim->pcm)
-    cache->bytes -= victim->count * sizeof *victim->pcm;
-  std::free(victim->pcm);
-  cache->bytes += decodedCount * sizeof *fresh;
-  victim->pcm = fresh;
-  victim->bank = bank;
-  victim->base = decodedBase;
-  victim->last = desc->address_c;
-  victim->count = decodedCount;
-  victim->refs = 0;
-  victim->last_use = ++cache->clock;
-  trimToBudget(cache);
+  install(cache, victim, fresh, bank, decodedBase, desc->address_c,
+          decodedCount, 0u);
   return true;
 }
 
@@ -230,20 +284,18 @@ void wave_cache_release(struct xp_wave_cache *cache, const int32_t *pcm)
   if (!pcm)
     return;
   Guard guard(cache);
-  if (cache) {
-    for (unsigned i = 0; i < XP_WAVE_CACHE_ENTRIES; ++i) {
-      struct xp_wave_cache_entry *entry = cache->entries + i;
-      if (entry->pcm == pcm) {
-        assert(entry->refs > 0);
-        if (entry->refs > 0)
-          --entry->refs;
-        if (entry->refs == 0)
-          trimToBudget(cache);
-        return;
-      }
-    }
+  struct xp_wave_cache_entry *entry =
+    cache ? findBuffer(cache, pcm) : nullptr;
+  if (!entry) {
+    /* A private decode: no entry holds it. */
+    std::free(const_cast<int32_t *>(pcm));
+    return;
   }
-  std::free(const_cast<int32_t *>(pcm));
+  assert(entry->refs > 0);
+  if (entry->refs > 0)
+    --entry->refs;
+  if (entry->refs == 0)
+    trimToBudget(cache);
 }
 
 void wave_cache_clear(struct xp_wave_cache *cache)
