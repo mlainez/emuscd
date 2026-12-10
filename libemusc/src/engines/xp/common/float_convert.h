@@ -12,11 +12,26 @@
 #ifndef EMUSC_XP_COMMON_FLOAT_CONVERT_H
 #define EMUSC_XP_COMMON_FLOAT_CONVERT_H
 
+#include <cfloat>
 #include <cmath>
 #include <stdint.h>
 
 #if defined(__i386__) && !defined(__SSE2_MATH__)
 #define XP_X87_DOUBLE 1
+#endif
+
+/* 1 where every double operation rounds to a double as it is computed: the
+   compiler evaluates doubles as doubles, or the build keeps them on an x87
+   whose precision control is set to 53 bits (EMUSC_X87_DOUBLE_PRECISION,
+   libemusc/tools/x87_precision.h), which rounds each result's significand
+   as a double does. That x87 still has the wider exponent range, so the
+   promise holds for values that stay clear of a double's subnormals and
+   overflow. Where it holds, two loops that make the same operations in the
+   same order make the same values, however each was compiled. */
+#if FLT_EVAL_METHOD == 0 || defined(EMUSC_X87_DOUBLE_PRECISION)
+#define XP_DOUBLE_ROUNDS_AS_DOUBLE 1
+#else
+#define XP_DOUBLE_ROUNDS_AS_DOUBLE 0
 #endif
 
 /* (int32_t)value for a value truncation leaves inside int32_t. Rounding to

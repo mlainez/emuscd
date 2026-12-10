@@ -10,6 +10,7 @@
 #include "engines/xp/eq.h"
 #include "engines/xp/output.h"
 #include "engines/xp/reverb.h"
+#include "engines/xp/common/float_convert.h"
 #include "engines/xp/common/rest.h"
 #include "engines/xp/devices/jv1080.h"
 
@@ -305,9 +306,10 @@ void chorusPair(struct xp_chorus pair[2], const struct XpDeviceProfile *profile)
 
 void testChorus()
 {
-  /* chorus_idle() is never true where doubles are evaluated wider than a
-     double (chorus.h); the twin must agree there all the same. */
-  const bool idles = FLT_EVAL_METHOD == 0;
+  /* chorus_idle() is never true where a double operation may round wider
+     than a double (common/float_convert.h); the twin must agree there all
+     the same. */
+  const bool idles = XP_DOUBLE_ROUNDS_AS_DOUBLE;
   Random random = { 2u };
   struct xp_chorus pair[2];
   const struct XpDeviceProfile *profiles[2] = { &SC88_PROFILE,

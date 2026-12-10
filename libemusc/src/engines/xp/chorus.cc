@@ -3,6 +3,7 @@
 #include "reverb.h"
 
 #include "common/constants.h"
+#include "common/float_convert.h"
 #include "devices/sc88.h"
 
 #include <cfloat>
@@ -264,11 +265,12 @@ void chorus_process(struct xp_chorus *ch, const float *send, float *stereo,
 
 bool chorus_idle(struct xp_chorus *ch, const float *send, size_t frames)
 {
-#if FLT_EVAL_METHOD != 0
-  /* Where the compiler evaluates doubles wider than a double, how the
-     phase rounds from frame to frame is whatever it made of
-     chorus_process()'s own loop, and a second loop here has no way to
-     promise the same. The chorus is never idle in such a build. */
+#if !XP_DOUBLE_ROUNDS_AS_DOUBLE
+  /* Where doubles are evaluated wider than a double, how the phase rounds
+     from frame to frame is whatever the compiler made of chorus_process()'s
+     own loop, and a second loop here has no way to promise the same. The
+     chorus is never idle in such a build. The phase stays in [0, 1), so
+     XP_DOUBLE_ROUNDS_AS_DOUBLE's exponent-range proviso never applies. */
   (void)ch;
   (void)send;
   (void)frames;

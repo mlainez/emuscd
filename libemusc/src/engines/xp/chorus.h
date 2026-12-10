@@ -113,9 +113,10 @@ void chorus_process(struct xp_chorus *ch, const float *send, float *stereo,
    What that call would have added to the mix is a zero in every frame, so
    a caller may use this only where the sign of a zero in the mix cannot
    reach its output. False means nothing was done and the block is
-   chorus_process()'s; it is always false in a build whose doubles are
-   evaluated in a wider format, where the phase cannot be stepped exactly
-   from outside that function. Anything that writes the chorus's state
+   chorus_process()'s; it is always false in a build where a double
+   operation may round wider than a double (XP_DOUBLE_ROUNDS_AS_DOUBLE in
+   common/float_convert.h), where the phase cannot be stepped exactly from
+   outside that function. Anything that writes the chorus's state
    other than through this file's functions has to clear `rest` as well. */
 bool chorus_idle(struct xp_chorus *ch, const float *send, size_t frames);
 
