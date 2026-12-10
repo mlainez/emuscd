@@ -1585,13 +1585,19 @@ struct EngineSegment {
   /* The frame each voice ran out at, or `frames` if it did not. */
   size_t end[kSegmentVoices];
   float gained[kSegmentVoices][XP_ENGINE_SEGMENT_FRAMES];
-  /* Where the segment's frames go. */
+  /* Where the segment's frames go, and how many frame ranges the sum is
+     cut into. */
   float *stereo, *send, *chorusSend, *delaySend;
+  unsigned mixRanges;
   /* The buses' running sums, a row each. */
   float mix[5][XP_ENGINE_SEGMENT_FRAMES];
 };
 
 namespace {
+
+/* Voice-frames in a segment from which the sum is worth handing to the
+   pool: below it, waking the workers costs more than the sum does. */
+constexpr size_t kPooledMixWork = 8192;
 
 EngineSegment *newSegment()
 {
@@ -1710,45 +1716,51 @@ void renderSegmentVoice(void *context, unsigned v)
                   segment->gained[v]);
 }
 
-/* The segment's voices summed into its buses, a voice at a time. Each
-   frame's sum takes the voices in their order, as the frame loop's does,
-   so it is the same sum. */
-void mixSegment(EngineSegment *segment)
+/* The segment's voices summed into its buses over one range of its
+   frames. Each frame's sum takes the voices in their order, as the frame
+   loop's does, so it is the same sum; a frame belongs to one range, so the
+   ranges can be summed in any order or at once. */
+void mixSegmentRange(void *context, unsigned range)
 {
-  const size_t frames = segment->frames;
+  EngineSegment *segment = (EngineSegment *)context;
+  const size_t from = segment->frames * range / segment->mixRanges;
+  const size_t to = segment->frames * (range + 1) / segment->mixRanges;
   float *left = segment->mix[0], *right = segment->mix[1];
   float *reverb = segment->mix[2], *chorus = segment->mix[3];
   float *delay = segment->mix[4];
-  for (size_t f = 0; f < frames; ++f)
+  for (size_t f = from; f < to; ++f)
     left[f] = right[f] = reverb[f] = chorus[f] = delay[f] = 0.0f;
   for (unsigned v = 0; v < segment->voiceCount; ++v) {
     const struct VoiceBuses buses = segment->buses[v];
     const float *gained = segment->gained[v];
-    const size_t end = segment->end[v];
-    for (size_t f = 0; f < end; ++f)
+    const size_t end = segment->end[v] < to ? segment->end[v] : to;
+    for (size_t f = from; f < end; ++f)
       left[f] += gained[f] * buses.left;
-    for (size_t f = 0; f < end; ++f)
+    for (size_t f = from; f < end; ++f)
       right[f] += gained[f] * buses.right;
     if (buses.reverb)
-      for (size_t f = 0; f < end; ++f)
+      for (size_t f = from; f < end; ++f)
         reverb[f] += gained[f] * buses.reverbGain;
     if (buses.delay)
-      for (size_t f = 0; f < end; ++f)
+      for (size_t f = from; f < end; ++f)
         delay[f] += gained[f] * buses.delayGain;
     if (buses.chorus)
-      for (size_t f = 0; f < end; ++f)
+      for (size_t f = from; f < end; ++f)
         chorus[f] += gained[f] * buses.chorusGain;
   }
-  for (size_t f = 0; f < frames; ++f) {
+  for (size_t f = from; f < to; ++f) {
     segment->stereo[f * 2] = left[f];
     segment->stereo[f * 2 + 1] = right[f];
   }
   if (segment->send)
-    std::memcpy(segment->send, reverb, frames * sizeof(float));
+    std::memcpy(segment->send + from, reverb + from,
+                (to - from) * sizeof(float));
   if (segment->chorusSend)
-    std::memcpy(segment->chorusSend, chorus, frames * sizeof(float));
+    std::memcpy(segment->chorusSend + from, chorus + from,
+                (to - from) * sizeof(float));
   if (segment->delaySend)
-    std::memcpy(segment->delaySend, delay, frames * sizeof(float));
+    std::memcpy(segment->delaySend + from, delay + from,
+                (to - from) * sizeof(float));
 }
 
 /* Each voice through a whole segment before the next voice, rather than
@@ -1823,7 +1835,13 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
     segment->send = send ? send + done : nullptr;
     segment->chorusSend = chorusSend ? chorusSend + done : nullptr;
     segment->delaySend = delaySend ? delaySend + done : nullptr;
-    mixSegment(segment);
+    if (engine->pool && (size_t)count * n >= kPooledMixWork) {
+      segment->mixRanges = engine->pool->threads();
+      engine->pool->run(segment->mixRanges, mixSegmentRange, segment);
+    } else {
+      segment->mixRanges = 1;
+      mixSegmentRange(segment, 0);
+    }
     /* The voices that ran out, handed back in the order the frame loop
        below hands them back: by frame, and within a frame the slots before
        the stopping voices, each ascending. */
