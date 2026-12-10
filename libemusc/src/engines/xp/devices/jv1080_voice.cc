@@ -3120,16 +3120,37 @@ XP_VOICE_STAGE bool voice_wave(struct XpJv1080Voice *voice, double *out)
        cycle, not an index into `pcm`. Every one of the four taps goes
        through the same mapping, so the turn needs no special case: the
        interpolator reads across it exactly as it reads anywhere else. */
-    long long c0 = (long long)voice->position;
+    const size_t c0 = (size_t)voice->position;
     frac = voice->position - (double)c0;
-    struct PingPongCycle c;
-    if (ping_pong_cycle(voice, &c)) {
-      v0 = cycle_value(&c, cycle_wrap(c0, c.cycle));
-      v1 = cycle_value(&c, cycle_wrap(c0 + 1, c.cycle));
-      vBack = cycle_value(&c, cycle_wrap(c0 - 1, c.cycle));
-      vFwd = cycle_value(&c, cycle_wrap(c0 + 2, c.cycle));
-    } else {
+    const size_t first = voice->loop_first, last = voice->loop_last;
+    const size_t span = last - first + 1u;
+    if (last >= voice->pcm_count || last < first) {
       v0 = v1 = vBack = vFwd = 0.0;
+    } else if (c0 > span && c0 + 2u < 2u * span) {
+      /* All four taps inside the forward pass: cycle_value's own reads,
+         without its tests. */
+      const int32_t *at = voice->pcm + first + (c0 - span);
+      vBack = (double)at[-1];
+      v0 = (double)at[0];
+      v1 = (double)at[1];
+      vFwd = (double)at[2];
+    } else if (c0 >= 1u && c0 + 3u < span) {
+      /* All four inside the reflected pass, short of the turn at its
+         end: the same, about the turn value. */
+      const double turn = (double)voice->pcm[last];
+      const int32_t *at = voice->pcm + (last - 1u - c0);
+      vBack = 2.0 * turn - (double)at[1];
+      v0 = 2.0 * turn - (double)at[0];
+      v1 = 2.0 * turn - (double)at[-1];
+      vFwd = 2.0 * turn - (double)at[-2];
+    } else {
+      struct PingPongCycle c;
+      ping_pong_cycle(voice, &c);
+      const long long i = (long long)c0;
+      v0 = cycle_value(&c, cycle_wrap(i, c.cycle));
+      v1 = cycle_value(&c, cycle_wrap(i + 1, c.cycle));
+      vBack = cycle_value(&c, cycle_wrap(i - 1, c.cycle));
+      vFwd = cycle_value(&c, cycle_wrap(i + 2, c.cycle));
     }
   } else {
   size_t i0 = (size_t)voice->position;
