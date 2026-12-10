@@ -27,7 +27,7 @@
 #include "../libemusc/src/synth.h"
 #include "../libemusc/src/control_rom.h"
 #include "../libemusc/src/wave_rom.h"
-#include "../libemusc/tools/mxcsr_ftz.h"
+#include "../libemusc/tools/flush_to_zero.h"
 #include "../libemusc/tools/x87_precision.h"
 #include "../libemusc/tools/win_realtime.h"
 #include "../libemusc/src/simple_mutex.h"

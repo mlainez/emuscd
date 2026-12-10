@@ -16,7 +16,13 @@ processor-specific artifacts or changing rendered audio.
   effects and LTO work in `sse1-engine-performance-plan.md`.
 
 Do not use blanket `-ffast-math`, reassociation, reciprocal estimates,
-flush-to-zero, reduced precision or a processor-specific `-mcpu` setting.
+reduced precision or a processor-specific `-mcpu` setting.
+
+The host tools run with flush-to-zero on ARM as they do on x86
+(`libemusc/tools/flush_to_zero.h`): set at startup, it lets the XP effects
+reach exact zero and rest after the music stops. The 32-bit ARM build renders
+the same bytes as x86-64 with it; the 64-bit build, already its own reference
+because of fused multiply-adds, changes in a few rare samples.
 
 ## Build and toolchain changes
 

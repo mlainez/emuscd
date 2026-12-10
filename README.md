@@ -360,6 +360,11 @@ against the objects the build produces by `cmake/check-baseline.sh`:
   builds do not produce bit-identical output to each other - ARM32's matches
   the x86-64 build's, ARM64's does not.
 
+The host tools run with flush-to-zero on both, as on x86: a result too small
+for a normal float or double becomes zero rather than a denormal, so decaying
+effect tails reach exact zero and the SC-88's effects stop computing once the
+music has stopped.
+
 Both builds also use `-O3 -pipe` and the same value-preserving subset of
 `-ffast-math` as the Windows build (`-fno-math-errno -fno-trapping-math
 -fno-signaling-nans`), verified byte-identical against a build without them

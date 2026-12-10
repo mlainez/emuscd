@@ -14,7 +14,7 @@
 #include "audio_out.h"
 #include "version.h"
 #include "cpu_list.h"
-#include "mxcsr_ftz.h"
+#include "flush_to_zero.h"
 #include "x87_precision.h"
 #include "rom_paths.h"
 #include "gain.h"
