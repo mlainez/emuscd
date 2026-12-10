@@ -158,6 +158,7 @@ class EmuscdDaemon {
   unsigned int block_frames;
   unsigned int render_threads;
   std::vector<unsigned> worker_cpus;
+  unsigned int max_voices;   // 0: the device's own polyphony
   bool show_stats;
   float gain_lin;
 
@@ -179,11 +180,13 @@ public:
                const std::string& pcm_device, const std::string& rom_directory,
                unsigned int requested_rate, unsigned int latency_ms,
                unsigned int block, unsigned int threads,
-               const std::vector<unsigned>& workers, bool stats,
+               const std::vector<unsigned>& workers,
+               unsigned int voices, bool stats,
                double gain_db, const std::string& midi_in,
                ResetMode reset)
       : sample_rate(requested_rate), block_frames(block),
-        render_threads(threads), worker_cpus(workers), show_stats(stats),
+        render_threads(threads), worker_cpus(workers), max_voices(voices),
+        show_stats(stats),
         gain_lin(gain_db_to_linear(gain_db)), rom_dir(rom_directory),
         reset_mode(reset) {
     init_alsa_midi(port_name);
@@ -327,6 +330,7 @@ public:
       new EmuSC::Synth(*new_ctrl, *new_wave));
     new_synth->set_audio_format(sample_rate, 2);
     new_synth->set_render_threads(render_threads, worker_cpus);
+    if (max_voices) new_synth->set_max_voices(max_voices);
 
     // Power-on reset (see power_on()), which is what the hardware does when it
     // is switched on and what a GS reset in the stream asks for later.
@@ -521,6 +525,7 @@ int main(int argc, char* argv[]) {
   unsigned int block = 256;
   unsigned int threads = 0;
   std::vector<unsigned> cpus;
+  unsigned int max_voices = 0;
   bool stats = false;
   int rt_priority = 0;
   double gain_db = 0.0;
@@ -567,6 +572,12 @@ int main(int argc, char* argv[]) {
       if (!emusc_tools::parse_cpu_list(need("--cpus"), cpus)) {
         std::cerr << "emuscd: --cpus takes a list such as 0-3 or 0,2,3"
                   << std::endl;
+        return 1;
+      }
+    } else if (arg == "--max-voices") {
+      max_voices = static_cast<unsigned int>(std::stoul(need("--max-voices")));
+      if (max_voices < 1) {
+        std::cerr << "emuscd: --max-voices must be >= 1" << std::endl;
         return 1;
       }
     } else if (arg == "--stats") {
@@ -618,6 +629,11 @@ int main(int argc, char* argv[]) {
           << "                       pool's from the last down, so a core kept\n"
           << "                       out of scheduling (isolcpus) still gets one.\n"
           << "                       Without --threads, one thread per CPU listed\n"
+          << "  --max-voices N      Cap simultaneous voices below the device's own\n"
+          << "                       polyphony (24 SC-55, 28 SC-55mkII/JV-880, 64\n"
+          << "                       SC-88/JV-1080), trading polyphony for headroom\n"
+          << "                       on a host too slow to sustain the device's\n"
+          << "                       worst case (default: the device's own)\n"
           << "  --stats             Every 5 s on stderr: render time per block as\n"
           << "                       a share of its playing time (avg, p99, max)\n"
           << "  --rt PRIO           Run the render threads SCHED_FIFO at PRIO (1-99)\n"
@@ -678,7 +694,8 @@ int main(int argc, char* argv[]) {
 
   try {
     EmuscdDaemon daemon(device, port_name, pcm_device, rom_dir, rate,
-                         latency_ms, block, threads, worker_cpus, stats,
+                         latency_ms, block, threads, worker_cpus, max_voices,
+                         stats,
                          gain_db, midi_in, reset_mode);
     daemon.run();
   } catch (const std::exception& e) {

@@ -498,6 +498,8 @@ Common options:
                       this thread on the first, the pool's from the last
                       down, so a core kept out of scheduling (isolcpus)
                       still gets one. Without --threads, one per CPU listed
+  --max-voices N      Cap simultaneous voices below the device's own
+                      polyphony, for a host too slow for its worst case
   --stats             Every 5 s on stderr: render time per block as a
                       share of its playing time (avg, p99, max)
   --help              Show full help
@@ -551,6 +553,8 @@ Common options:
   --rate HZ            Audio sample rate (default: 48000)
   --block N            Audio frames per wave buffer (default: 256)
   --latency MS         Requested output buffer size in ms (default: 20)
+  --max-voices N       Cap simultaneous voices below the device's own
+                       polyphony, for a machine too slow for its worst case
   --help               Show full help
 ```
 
