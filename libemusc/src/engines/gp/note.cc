@@ -317,7 +317,7 @@ bool Note::get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
       finished[p] = 1;
       continue;
     }
-    std::array<float, 256> partialSend = {};
+    std::array<float, 256> partialSend;
     finished[p] = _partial[p]->get_sample_set(dryBus, partialSend);
 
     const float rd = _reverbDepth * _partialRevShare[p];

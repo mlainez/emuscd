@@ -168,10 +168,13 @@ bool Partial::get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
   if (_toneGate > 0 && --_toneGate == 0)
     _release_now(_toneGateVel);
 
-  if (_toneCancelled)                    // HOLD, released inside the delay
+  if (_toneCancelled) {                  // HOLD, released inside the delay
+    sendBus.fill(0.0f);
     return 1;
+  }
 
   if (_toneWait != 0) {
+    sendBus.fill(0.0f);
     if (_damping)                        // its voice was taken while it waited
       return 1;
     if (_toneWait > 0)
@@ -184,15 +187,19 @@ bool Partial::get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
   // A finished voice generates nothing, but one that started inside a control
   // period still owes the samples its start delay pushed past the end of the
   // last period. Emit those once, then report the voice as done.
-  if (finished && (_startDelay == 0 || _delayDrained))
+  if (finished && (_startDelay == 0 || _delayDrained)) {
+    sendBus.fill(0.0f);
     return 1;
+  }
 
   // Left uninitialised: on the sounding path below, the oscillator writes
   // every element of partialBuf[0], the TVF rewrites it in place, and the TVA
   // assigns all 256 elements of each of the three blocks from it. The drain
   // path is the one that needs them silent, and clears them itself.
+  // A voice with no start delay has its send written straight into sendBus.
   std::array<std::array<float, 256>, 2> partialBuf;
-  std::array<float, 256> partialSend;
+  std::array<float, 256> heldSend;
+  std::array<float, 256> &partialSend = (_startDelay == 0) ? sendBus : heldSend;
 
   if (finished) {
     // Silence, because what this period owes is the tail the start delay
@@ -244,7 +251,6 @@ bool Partial::get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
     for (int i = 0; i < 256; i++) {
       dryBus[0][i] += partialBuf[0][i];
       dryBus[1][i] += partialBuf[1][i];
-      sendBus[i]   += partialSend[i];
     }
 
     return 0;
@@ -258,12 +264,12 @@ bool Partial::get_sample_set(std::array<std::array<float, 256>, 2> &dryBus,
   for (int i = 0; i < d; i++) {
     dryBus[0][i] += _delayL[i];
     dryBus[1][i] += _delayR[i];
-    sendBus[i]   += _delayS[i];
+    sendBus[i]    = _delayS[i];
   }
   for (int i = d; i < 256; i++) {
     dryBus[0][i] += partialBuf[0][i - d];
     dryBus[1][i] += partialBuf[1][i - d];
-    sendBus[i]   += partialSend[i - d];
+    sendBus[i]    = partialSend[i - d];
   }
   for (int i = 0; i < d; i++) {
     _delayL[i] = partialBuf[0][256 - d + i];
