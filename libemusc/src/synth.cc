@@ -920,10 +920,16 @@ void Synth::_apply_midi_sysex(uint8_t *data, uint16_t length)
     return;
   }
 
-  std::printf("libEmuSC: Valid SysEx  message received: ");
-  for (int i = 0; i < length; i ++)
-    std::printf("%x ", (int) data[i]);
-  std::printf("\n");
+  // EMUSC_DEBUG_SYSEX prints every accepted Roland SysEx message. Off by
+  // default: this is the thread that renders audio, and a write to a
+  // terminal or a pipe can block it. Diagnostics only.
+  static const bool dbgSysEx = getenv("EMUSC_DEBUG_SYSEX") != nullptr;
+  if (dbgSysEx) {
+    std::printf("libEmuSC: Valid SysEx  message received: ");
+    for (int i = 0; i < length; i ++)
+      std::printf("%x ", (int) data[i]);
+    std::printf("\n");
+  }
 
   if (data[4] == 0x11) {
     std::fprintf(stderr, "SysEx responses are not implemented yet\n");
