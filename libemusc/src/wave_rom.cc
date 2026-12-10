@@ -50,6 +50,18 @@ WaveRom::WaveRom(std::vector<std::string> romPath, ControlRom &ctrlRom)
     return;
   }
 
+  // A bit permutation of a value is the OR of the permutations of its
+  // parts, so an address is unscrambled as two 10-bit halves and a data
+  // byte whole, each from a table of the permutation itself.
+  uint32_t addressLow[1024], addressHigh[1024];
+  int8_t data[256];
+  for (uint32_t v = 0; v < 1024; v++) {
+    addressLow[v] = _permute_address(v);
+    addressHigh[v] = _permute_address(v << 10);
+  }
+  for (uint32_t v = 0; v < 256; v++)
+    data[v] = _permute_data((int8_t) v);
+
   for (auto rp : romPath) {
     BinFile romFile(rp, "rb");
     if (!romFile.is_open()) {
@@ -65,13 +77,14 @@ WaveRom::WaveRom(std::vector<std::string> romPath, ControlRom &ctrlRom)
     uint32_t offset = romData.size();
     romData.resize(romData.size() + encBuf.size());
 
-    const enum ControlRom::SynthGen gen = ctrlRom.generation();
-
-    for (int m = 0; m < encBuf.size(); m += 0x100000) {
-      for (uint32_t i = 0; i < 0x100000; i++) {
-	romData[_unscramble_address(i, gen) + m + offset] =
-	  i >= 0x20 ? _unscramble_data(encBuf[i + m], gen) : encBuf[i + m];
-      }
+    // The first 32 bytes of each megabyte are stored as they are. Every
+    // other byte has its address and its data bits permuted.
+    for (size_t m = 0; m < encBuf.size(); m += 0x100000) {
+      for (uint32_t i = 0; i < 0x20; i++)
+	romData[i + m + offset] = encBuf[i + m];
+      for (uint32_t i = 0x20; i < 0x100000; i++)
+	romData[(addressLow[i & 0x3ff] | addressHigh[i >> 10]) + m + offset] =
+	  data[(uint8_t) encBuf[i + m]];
     }
 
     romFile.close();
@@ -90,35 +103,26 @@ WaveRom::WaveRom(std::vector<std::string> romPath, ControlRom &ctrlRom)
 
 
 // Discovered and written by NewRisingSun
-uint32_t WaveRom::_unscramble_address(uint32_t address,
-                                      enum ControlRom::SynthGen synthGen)
+uint32_t WaveRom::_permute_address(uint32_t address)
 {
   // The JV family scrambles the CONTENTS of its wave ROMs exactly as the SC-55
   // does, so there is no JV branch here. The service-note schematic showing the
   // tone generator's WAD lines reaching the ROM's WA pins in a permuted order
   // describes the WIRING, which the dumps have already undone (P-0370); it says
   // nothing about the content scrambling below.
-
+  static const int addressOrder [20] =
+    { 0x02, 0x00, 0x03, 0x04,0x01, 0x09, 0x0D, 0x0A, 0x12,
+      0x11, 0x06, 0x0F, 0x0B, 0x10, 0x08, 0x05, 0x0C, 0x07, 0x0E, 0x13 };
 
   uint32_t newAddress = 0;
-  if (address >= 0x20) {	// The first 32 bytes are not encrypted
-    static const int addressOrder [20] =
-      { 0x02, 0x00, 0x03, 0x04,0x01, 0x09, 0x0D, 0x0A, 0x12,
-        0x11, 0x06, 0x0F, 0x0B, 0x10, 0x08, 0x05, 0x0C, 0x07, 0x0E, 0x13 };
-    for (uint32_t bit = 0; bit < 20; bit++) {
-      newAddress |= ((address >> addressOrder[bit]) & 1) << bit;
-    }
-  } else {
-    newAddress = address;
-  }
+  for (uint32_t bit = 0; bit < 20; bit++)
+    newAddress |= ((address >> addressOrder[bit]) & 1) << bit;
 
   return newAddress;
 }
 
 
-
-int8_t WaveRom::_unscramble_data(int8_t byte,
-                                 enum ControlRom::SynthGen synthGen)
+int8_t WaveRom::_permute_data(int8_t byte)
 {
   uint8_t byteOrder[8] = {2, 0, 4, 5, 7, 6, 3, 1};
   uint32_t newByte = 0;

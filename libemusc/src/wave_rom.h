@@ -52,10 +52,10 @@ private:
   // device.
   std::vector<std::vector<uint8_t>> _rawChips;
 
-  uint32_t _unscramble_address(uint32_t address,
-                               enum ControlRom::SynthGen synthGen);
-  int8_t   _unscramble_data(int8_t byte,
-                            enum ControlRom::SynthGen synthGen);
+  // The bit permutations a Sound Canvas wave ROM's addresses and data are
+  // scrambled with.
+  static uint32_t _permute_address(uint32_t address);
+  static int8_t   _permute_data(int8_t byte);
 
   uint32_t _find_samples_rom_address(uint32_t address,
                                      const WaveAddressing &wave);
