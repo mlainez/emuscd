@@ -2956,45 +2956,52 @@ void jv1080_voice_release(struct XpJv1080Voice *voice)
 
 namespace {
 
+/* The per-sample stages below are compiled into the loops that run them:
+   left as calls they pass the voice through memory once per stage per
+   sample. */
+#if defined(__GNUC__)
+#define XP_VOICE_STAGE inline __attribute__((always_inline))
+#else
+#define XP_VOICE_STAGE inline
+#endif
+
 /* One sample of a voice, in the stages the structure types route between:
    the control blocks, the wave generator, the amplitude envelope, the TVA's
    gain, the TVF and the read head's advance. jv1080_voice_render runs them
-   in this order; a structured pair runs the two voices' stages in its own. */
-void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
+   in this order; a structured pair runs the two voices' stages in its own.
+
+   The control blocks are in three parts, so that a loop can run every
+   sample up to the next block without asking again: controls_update does
+   whatever falls due on this sample, controls_clear counts the samples
+   from this one on which nothing more falls due, and controls_elapse
+   moves the countdowns past samples that have been rendered. */
+void controls_update(struct XpJv1080Voice *voice, bool sweeping,
+                     bool lfoFilter)
 {
   /* The LFOs, once per control block as the filter envelope is
      (`M-074`). */
-  if (voice->lfo_active) {
-    if (!voice->lfo_countdown) {
-      lfo_update(voice, (double)voice->lfo_period * voice->sample_period);
-      if (lfoFilter && !sweeping)
-        set_filter(voice, voice->output_rate);
-      voice->lfo_countdown = voice->lfo_period;
-    }
-    --voice->lfo_countdown;
+  if (voice->lfo_active && !voice->lfo_countdown) {
+    lfo_update(voice, (double)voice->lfo_period * voice->sample_period);
+    if (lfoFilter && !sweeping)
+      set_filter(voice, voice->output_rate);
+    voice->lfo_countdown = voice->lfo_period;
   }
   /* The pitch envelope, once per control block as the others are. */
-  if (voice->penv_active) {
-    if (!voice->penv_countdown) {
-      pitch_env_advance(voice, (double)voice->penv_period *
-                                 voice->sample_period);
-      voice->penv_ratio = std::pow(2.0, voice->penv_value / 1200.0);
-      voice->penv_countdown = voice->penv_period;
-    }
-    --voice->penv_countdown;
+  if (voice->penv_active && !voice->penv_countdown) {
+    pitch_env_advance(voice, (double)voice->penv_period *
+                               voice->sample_period);
+    voice->penv_ratio = std::pow(2.0, voice->penv_value / 1200.0);
+    voice->penv_countdown = voice->penv_period;
   }
   /* The filter envelope, once per control block rather than per sample
      (`M-074`). A voice whose envelope cannot move the corner - no filter
      or no depth - never enters here and its section is solved once at
      note-on, as it was before this envelope existed. */
-  if (sweeping) {
-    if (!voice->control_countdown) {
-      filter_env_advance(voice, (double)voice->control_period *
-                                  voice->sample_period);
-      set_filter(voice, voice->output_rate);
-      voice->control_countdown = voice->control_period;
-    }
-    --voice->control_countdown;
+  if (sweeping && !voice->control_countdown) {
+    filter_env_advance(voice, (double)voice->control_period *
+                                voice->sample_period);
+    set_filter(voice, voice->output_rate);
+    voice->control_countdown = voice->control_period;
   }
   /* The pan, after the LFOs so that the first tick snaps to a pan their
      first update has already moved. */
@@ -3002,10 +3009,41 @@ void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
     pan_tick(voice);
     voice->pan_countdown = voice->pan_period;
   }
-  --voice->pan_countdown;
 }
 
-bool voice_wave(struct XpJv1080Voice *voice, double *out)
+/* After controls_update every countdown that runs is at least one: the
+   periods are (see jv1080_voice_start). */
+size_t controls_clear(const struct XpJv1080Voice *voice, bool sweeping)
+{
+  size_t clear = voice->pan_countdown;
+  if (voice->lfo_active && voice->lfo_countdown < clear)
+    clear = voice->lfo_countdown;
+  if (voice->penv_active && voice->penv_countdown < clear)
+    clear = voice->penv_countdown;
+  if (sweeping && voice->control_countdown < clear)
+    clear = voice->control_countdown;
+  return clear;
+}
+
+void controls_elapse(struct XpJv1080Voice *voice, bool sweeping,
+                     size_t samples)
+{
+  if (voice->lfo_active)
+    voice->lfo_countdown -= samples;
+  if (voice->penv_active)
+    voice->penv_countdown -= samples;
+  if (sweeping)
+    voice->control_countdown -= samples;
+  voice->pan_countdown -= samples;
+}
+
+void voice_controls(struct XpJv1080Voice *voice, bool sweeping, bool lfoFilter)
+{
+  controls_update(voice, sweeping, lfoFilter);
+  controls_elapse(voice, sweeping, 1u);
+}
+
+XP_VOICE_STAGE bool voice_wave(struct XpJv1080Voice *voice, double *out)
 {
   /* THE INTERPOLATOR IS A FOUR-POINT CUBIC B-SPLINE, the kernel this
      chip was measured to use - the same one `oscillator.cc` gives the
@@ -3107,7 +3145,7 @@ bool voice_wave(struct XpJv1080Voice *voice, double *out)
   return true;
 }
 
-bool voice_envelope(struct XpJv1080Voice *voice)
+XP_VOICE_STAGE bool voice_envelope(struct XpJv1080Voice *voice)
 {
   /* The envelope, one segment at a time. The attack follows its measured
      shape over its measured duration; every later segment moves linearly
@@ -3208,39 +3246,31 @@ double fxm_step(struct XpJv1080Voice *voice)
   return ratio;
 }
 
-bool voice_advance(struct XpJv1080Voice *voice)
+/* The read head's step for one sample, before FXM: the element's own
+   increment under every pitch factor in force, held to the most the head
+   may advance. Nothing in it moves between two control blocks unless a
+   portamento glide is running. */
+XP_VOICE_STAGE double voice_step(const struct XpJv1080Voice *voice)
 {
-  const double fxm = fxm_step(voice);
-  if (voice->porta_left) {
-    if (--voice->porta_left) {
-      voice->porta_ratio *= voice->porta_factor;
-      voice->porta_cents += voice->porta_cents_step;
-    } else {
-      voice->porta_ratio = voice->porta_end_ratio;
-      voice->porta_cents = voice->porta_end_cents;
-    }
-  }
+  double step = voice->increment * voice->bend_ratio *
+    voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
+  if (voice->lfo_active)
+    step *= voice->lfo_pitch_ratio;
+  if (step > voice->step_ceiling)
+    step = voice->step_ceiling;
+  return step;
+}
+
+/* Moves the read head by `step`. False once the element has played out. */
+XP_VOICE_STAGE bool voice_move(struct XpJv1080Voice *voice, double step)
+{
   if (voice->reverse) {
-    double step = voice->increment * voice->bend_ratio *
-      voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
-    if (voice->lfo_active)
-      step *= voice->lfo_pitch_ratio;
-    if (step > voice->step_ceiling)
-      step = voice->step_ceiling;
-    step *= fxm;
     voice->position -= step;
     if (voice->position < 1.0) {
       voice->active = false;
       return false;
     }
   } else {
-    double step = voice->increment * voice->bend_ratio *
-      voice->matrix_pitch_ratio * voice->penv_ratio * voice->porta_ratio;
-    if (voice->lfo_active)
-      step *= voice->lfo_pitch_ratio;
-    if (step > voice->step_ceiling)
-      step = voice->step_ceiling;
-    step *= fxm;
     voice->position += step;
     if (voice->in_cycle) {
       /* Wrapped by the cycle, not by the loop's length: a full cycle is
@@ -3266,6 +3296,21 @@ bool voice_advance(struct XpJv1080Voice *voice)
     }
   }
   return true;
+}
+
+XP_VOICE_STAGE bool voice_advance(struct XpJv1080Voice *voice)
+{
+  const double fxm = fxm_step(voice);
+  if (voice->porta_left) {
+    if (--voice->porta_left) {
+      voice->porta_ratio *= voice->porta_factor;
+      voice->porta_cents += voice->porta_cents_step;
+    } else {
+      voice->porta_ratio = voice->porta_end_ratio;
+      voice->porta_cents = voice->porta_end_cents;
+    }
+  }
+  return voice_move(voice, voice_step(voice) * fxm);
 }
 
 }  // namespace
@@ -3452,20 +3497,39 @@ bool jv1080_voice_render(struct XpJv1080Voice *voice, float *l, float *r,
   const bool lfoFilter = voice->filter_type &&
     (voice->lfo_cutoff_units[0] != 0.0 || voice->lfo_cutoff_units[1] != 0.0);
 
-  for (size_t n = 0; n < frames; ++n) {
-    voice_controls(voice, sweeping, lfoFilter);
-    double sample;
-    if (!voice_wave(voice, &sample))
+  for (size_t n = 0; n < frames;) {
+    controls_update(voice, sweeping, lfoFilter);
+    size_t run = controls_clear(voice, sweeping);
+    if (run > frames - n)
+      run = frames - n;
+    /* With no glide and no FXM the step holds until the next control
+       block; FXM's factor is then one, which changes no product. */
+    const bool steady = !voice->porta_left && !voice->fxm_active;
+    const double step = steady ? voice_step(voice) : 0.0;
+    const double left = voice->gain_left, right = voice->gain_right;
+    size_t done = 0;
+    bool ended = false;
+    while (done < run && !ended) {
+      double sample;
+      const size_t at = n + done;
+      /* The sample counts as rendered once its control blocks have run,
+         whichever stage then ends the voice. */
+      ++done;
+      if (!voice_wave(voice, &sample) || !voice_envelope(voice)) {
+        ended = true;
+        break;
+      }
+      double value = voice_tvf(voice, voice_tva(voice, sample));
+      l[at] += (float)(value * left);
+      r[at] += (float)(value * right);
+      if (unpanned)
+        unpanned[at] += (float)value;
+      ended = !(steady ? voice_move(voice, step) : voice_advance(voice));
+    }
+    controls_elapse(voice, sweeping, done);
+    if (ended)
       break;
-    if (!voice_envelope(voice))
-      break;
-    double value = voice_tvf(voice, voice_tva(voice, sample));
-    l[n] += (float)(value * voice->gain_left);
-    r[n] += (float)(value * voice->gain_right);
-    if (unpanned)
-      unpanned[n] += (float)value;
-    if (!voice_advance(voice))
-      break;
+    n += run;
   }
   return voice->active;
 }
