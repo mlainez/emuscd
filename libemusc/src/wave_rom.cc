@@ -40,13 +40,8 @@ WaveRom::WaveRom(std::vector<std::string> romPath, ControlRom &ctrlRom)
   // them with that board's own scheme, so neither the address unscrambling
   // below nor the sample-set extraction that follows it applies.
   if (ctrlRom.uses_xp_engine()) {
-    for (auto &rp : romPath) {
-      BinFile f(rp, "rb");
-      if (!f.is_open())
-        throw(std::string("Unable to open wave ROM file: ") + rp);
-      std::vector<char> raw = f.read_all();
-      _rawChips.emplace_back(raw.begin(), raw.end());
-    }
+    _rawChipPaths = romPath;
+    _read_raw_chips();
     return;
   }
 
@@ -99,6 +94,33 @@ WaveRom::WaveRom(std::vector<std::string> romPath, ControlRom &ctrlRom)
 
   _version = std::string(&romData[0x1c], 4);
   _date = std::string(&romData[0x30], 10);
+}
+
+
+void WaveRom::_read_raw_chips(void)
+{
+  _rawChips.clear();
+  for (auto &rp : _rawChipPaths) {
+    BinFile f(rp, "rb");
+    if (!f.is_open())
+      throw(std::string("Unable to open wave ROM file: ") + rp);
+    std::vector<char> raw = f.read_all();
+    _rawChips.emplace_back(raw.begin(), raw.end());
+  }
+}
+
+
+const std::vector<std::vector<uint8_t>> &WaveRom::raw_chips(void)
+{
+  if (_rawChips.empty() && !_rawChipPaths.empty())
+    _read_raw_chips();
+  return _rawChips;
+}
+
+
+void WaveRom::release_raw_chips(void)
+{
+  std::vector<std::vector<uint8_t>>().swap(_rawChips);
 }
 
 

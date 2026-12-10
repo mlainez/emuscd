@@ -88,42 +88,59 @@ Synth::Synth(ControlRom &controlRom, WaveRom &waveRom, SoundMap map)
 // fixed at init.
 bool Synth::_xp_configure(uint32_t sampleRate)
 {
-  if (_xpDevice) {
-    Xp::device_destroy(_xpDevice);
-    delete _xpDevice;
-    _xpDevice = nullptr;
-  }
+  Xp::Device *previous = _xpDevice;
+  _xpDevice = nullptr;
 
   const std::vector<uint8_t> &ctrl = _ctrlRom.device_rom();
-  const std::vector<std::vector<uint8_t>> &chips = _waveRom.raw_chips();
-
-  if (ctrl.empty() || chips.size() != XP_WAVE_CHIP_COUNT) {
-    std::fprintf(stderr, "libEmuSC: %s needs its control ROM and "
-                 "%d wave ROM images, got %zu\n", _ctrlRom.model().c_str(),
-                 (int) XP_WAVE_CHIP_COUNT, chips.size());
-    return false;
-  }
-
-  const uint8_t *raw[XP_WAVE_CHIP_COUNT];
+  const uint8_t *chips[XP_WAVE_CHIP_COUNT];
   size_t sizes[XP_WAVE_CHIP_COUNT];
-  for (int i = 0; i < (int) XP_WAVE_CHIP_COUNT; i++) {
-    raw[i]   = chips[i].data();
-    sizes[i] = chips[i].size();
-  }
+  bool ok = !ctrl.empty();
+  Xp::Device *device = new Xp::Device();
 
-  _xpDevice = new Xp::Device();
   /* The wrap is not a choice: the wave directory's own pitch corrections are
      cut against a loop traversal of `span / step` output samples, which is
      what carrying the remainder gives. `sc88_oscillator_wrapped_phase` holds
      the evidence and `sc88_oscillator_test` holds the arithmetic. */
-  if (!Xp::device_init_raw(_xpDevice, ctrl.data(), ctrl.size(), raw, sizes,
-                           (double) sampleRate, XP_WRAP_FULL_CARRY)) {
-    delete _xpDevice;
-    _xpDevice = nullptr;
+  if (ok && previous) {
+    // The open engine already holds the chips descrambled, and the wave ROM
+    // no longer holds them at all: the new engine copies those.
+    for (int i = 0; i < (int) XP_WAVE_CHIP_COUNT; i++) {
+      chips[i] = previous->decoded_chips[i];
+      sizes[i] = previous->banks[i * 2].size + previous->banks[i * 2 + 1].size;
+    }
+    ok = Xp::device_init_decoded(device, ctrl.data(), ctrl.size(), chips,
+                                 sizes, (double) sampleRate,
+                                 XP_WRAP_FULL_CARRY);
+  } else if (ok) {
+    try {
+      const std::vector<std::vector<uint8_t>> &raw = _waveRom.raw_chips();
+      ok = raw.size() == XP_WAVE_CHIP_COUNT;
+      for (int i = 0; ok && i < (int) XP_WAVE_CHIP_COUNT; i++) {
+        chips[i] = raw[i].data();
+        sizes[i] = raw[i].size();
+      }
+      ok = ok && Xp::device_init_raw(device, ctrl.data(), ctrl.size(), chips,
+                                     sizes, (double) sampleRate,
+                                     XP_WRAP_FULL_CARRY);
+    } catch (const std::string &) {
+      ok = false;
+    }
+    // The engine has its own descrambled copy now, or never will.
+    _waveRom.release_raw_chips();
+  }
+
+  if (previous) {
+    Xp::device_destroy(previous);
+    delete previous;
+  }
+  if (!ok) {
+    delete device;
     std::fprintf(stderr, "libEmuSC: the XP engine refused %s's ROM images\n",
                  _ctrlRom.model().c_str());
     return false;
   }
+
+  _xpDevice = device;
   if (_maxVoicesSet)
     Xp::device_set_max_voices(_xpDevice, _maxVoices);
   if (_renderPool)
