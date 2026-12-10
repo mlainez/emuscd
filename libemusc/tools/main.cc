@@ -15,6 +15,7 @@
 #include "version.h"
 #include "cpu_list.h"
 #include "mxcsr_ftz.h"
+#include "x87_precision.h"
 #include "rom_paths.h"
 #include "gain.h"
 
@@ -408,6 +409,7 @@ inline int16_t to_i16(float x) {
 
 int main(int argc, char **argv) {
   set_flush_denormals_to_zero();
+  set_x87_double_precision();
 
   Options o = parse_args(argc, argv);
 
@@ -719,6 +721,9 @@ int main(int argc, char **argv) {
         }
         next++;
       }
+      // --play's audio API runs on this thread between blocks and may leave
+      // the x87 control word changed.
+      set_x87_double_precision();
       const auto block_begin = clock::now();
       synth.get_next_frames(rendered.data(), count);
       block_load.push_back(

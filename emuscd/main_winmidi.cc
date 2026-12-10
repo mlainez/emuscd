@@ -28,6 +28,7 @@
 #include "../libemusc/src/control_rom.h"
 #include "../libemusc/src/wave_rom.h"
 #include "../libemusc/tools/mxcsr_ftz.h"
+#include "../libemusc/tools/x87_precision.h"
 #include "../libemusc/tools/win_realtime.h"
 #include "../libemusc/src/simple_mutex.h"
 
@@ -353,6 +354,9 @@ private:
 
   void render_frames(int16_t *dst, unsigned frames) {
     const Clock::time_point start = Clock::now();
+    // DirectSound and the drivers under it run on this thread between
+    // blocks and may leave the x87 control word changed.
+    set_x87_double_precision();
     if (_rendered.size() < frames * 2) _rendered.resize(frames * 2);
     if (_synth)
       _synth->get_next_frames(_rendered.data(), frames);
@@ -526,6 +530,7 @@ private:
 
 int main(int argc, char **argv) {
   set_flush_denormals_to_zero();
+  set_x87_double_precision();
 
   std::string device = "sc88";
   std::string romDir;

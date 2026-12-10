@@ -79,6 +79,45 @@ if(NOT EMUSC_PGO STREQUAL "off")
   message(STATUS "Profile-guided optimization: ${EMUSC_PGO} (${EMUSC_PGO_DIR})")
 endif()
 
+# A build whose doubles are computed on the x87 (32-bit x86 without SSE2) is
+# slow because GCC stores and reloads every intermediate to round it to double
+# (-fexcess-precision=standard, its default for ISO C++). This option drops
+# those reloads and has the x87 round to double itself instead: it compiles
+# with -fexcess-precision=fast and sets the x87 precision control to 53 bits
+# at the start of every executable (libemusc/tools/x87_precision.h, which
+# says what a thread that renders must do), widened again only inside the C
+# library's transcendental functions. These belong together - the flag alone
+# changes rendered output - so one option switches them all.
+#
+# Off by default everywhere, because it is not byte-exact: on the MinGW
+# 32-bit toolchain (-march=pentium3 -mfpmath=sse) the SC-55, SC-55mkII,
+# JV-880 and SC-88 render the same bytes with it as without, and the JV-1080
+# differs by one 16-bit step on two of its three demo songs, in 158 of 9.2
+# million samples and 51 of 10.8 million. Rendering takes 19% to 55% less
+# CPU time with it there, depending on the device. Pass
+# -DEMUSC_X87_DOUBLE_PRECISION=ON with that toolchain file to build it.
+option(EMUSC_X87_DOUBLE_PRECISION
+  "Round x87 arithmetic to double by precision control (32-bit x86, GCC)" OFF)
+if(EMUSC_X87_DOUBLE_PRECISION)
+  add_compile_options(-fexcess-precision=fast)
+  add_compile_definitions(EMUSC_X87_DOUBLE_PRECISION)
+  add_library(emusc_x87_startup OBJECT
+    libemusc/tools/x87_precision_startup.cc
+    libemusc/tools/x87_precision_libm.cc)
+  link_libraries(emusc_x87_startup)
+  # The C library's transcendentals need the x87's full precision for the
+  # length of a call: libemusc/tools/x87_precision_libm.cc wraps these.
+  set(EMUSC_X87_WRAPPED sin cos tan asin acos atan sinh cosh tanh exp exp2
+    expm1 log log2 log10 log1p cbrt pow atan2 hypot)
+  foreach(function ${EMUSC_X87_WRAPPED})
+    foreach(kind EXE SHARED)
+      set(CMAKE_${kind}_LINKER_FLAGS
+        "${CMAKE_${kind}_LINKER_FLAGS} -Wl,--wrap=${function},--wrap=${function}f")
+    endforeach()
+  endforeach()
+  message(STATUS "x87 precision control: 53 bits, -fexcess-precision=fast")
+endif()
+
 add_subdirectory(libemusc)
 
 # emuscd/ holds the realtime MIDI daemon for both platforms it's built on:

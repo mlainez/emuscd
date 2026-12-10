@@ -27,6 +27,7 @@
 #include "../libemusc/src/wave_rom.h"
 #include "../libemusc/tools/cpu_list.h"
 #include "../libemusc/tools/mxcsr_ftz.h"
+#include "../libemusc/tools/x87_precision.h"
 
 using namespace emuscd;
 
@@ -514,6 +515,7 @@ private:
 
 int main(int argc, char* argv[]) {
   set_flush_denormals_to_zero();
+  set_x87_double_precision();
 
   std::string device = "sc88";
   std::string port_name = "emuscd";
