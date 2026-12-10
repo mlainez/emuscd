@@ -98,7 +98,7 @@ private:
   int _envLevelMode;
   int _prevEnvLevel;
 
-  std::array<int, 256> _coFreq;    // Cutoff frequency for each sample
+  std::array<int, 256> _coFreq;    // Cutoff per sample while it is moving
 
   uint8_t _key;
   int _velocity;
@@ -125,7 +125,7 @@ private:
   void _init_new_phase(enum Phase newPhase) override;
   void _iterate_phase(void) override;
 
-  void _smooth_cutoff(void);
+  bool _smooth_cutoff(void);
 };
 
 }}  // namespace EmuSC::Gp

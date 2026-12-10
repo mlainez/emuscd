@@ -31,12 +31,6 @@ SVF::SVF(Mode mode)
 {}
 
 
-void SVF::set_cutoff_freq(int coFreq)
-{
-  _f = coFreq / 32768.0f;
-}
-
-
 void SVF::set_resonance(int resonance)
 {
   _q = resonance / 64.0f;
