@@ -361,9 +361,9 @@ against the objects the build produces by `cmake/check-baseline.sh`:
   particular Cortex implementation. Advanced SIMD is mandatory in ARMv8-A and
   the compiler is free to use it; nothing beyond ARMv8.0 is, so no LSE
   atomics, CRC32, crypto, dot product or SVE. Unlike ARM32 this baseline does
-  have a fused multiply-add and the compiler contracts with it, so the two ARM
-  builds do not produce bit-identical output to each other - ARM32's matches
-  the x86-64 build's, ARM64's does not.
+  have a fused multiply-add, but the project compiles with
+  `-ffp-contract=off` everywhere, so both ARM builds render the same bytes as
+  the x86-64 build.
 
 The host tools run with flush-to-zero on both, as on x86: a result too small
 for a normal float or double becomes zero rather than a denormal, so decaying

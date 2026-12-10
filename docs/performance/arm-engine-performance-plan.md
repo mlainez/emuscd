@@ -20,9 +20,8 @@ reduced precision or a processor-specific `-mcpu` setting.
 
 The host tools run with flush-to-zero on ARM as they do on x86
 (`libemusc/tools/flush_to_zero.h`): set at startup, it lets the XP effects
-reach exact zero and rest after the music stops. The 32-bit ARM build renders
-the same bytes as x86-64 with it; the 64-bit build, already its own reference
-because of fused multiply-adds, changes in a few rare samples.
+reach exact zero and rest after the music stops. Both ARM builds render the
+same bytes as x86-64 with it.
 
 ## Build and toolchain changes
 
@@ -35,10 +34,11 @@ Strengthen the existing ARM toolchains rather than adding new build variants:
 - Use `-O3 -pipe` and independently verify the value-preserving flags
   `-fno-math-errno -fno-trapping-math -fno-signaling-nans` on both targets.
 
-Preserve the current contraction behavior on each architecture. The ARM32
-baseline has no FMA, while the existing baseline ARM64 build can use FMA; do
-not globally add `-ffp-contract=off`, because that would change ARM64's current
-results rather than merely optimize them.
+The project compiles with `-ffp-contract=off` on every target (top-level
+`CMakeLists.txt`). The ARM32 baseline has no FMA; the ARM64 one does, and with
+contraction allowed the compiler fused a block path and its per-sample twin
+differently, so an optimization that was exact elsewhere was not exact there.
+With it off, ARM64 renders the same bytes as x86-64 and ARM32.
 
 Add a build-time object inspection that confirms:
 

@@ -118,10 +118,9 @@ esac
 # Value-changing floating-point options. -fno-math-errno, -fno-trapping-math
 # and -fno-signaling-nans are deliberately absent: those three skip errno and
 # exception bookkeeping without changing a computed value, which is why the
-# toolchains set them. -ffp-contract=off is here not because it is unsafe but
-# because it changes results - ARM64's baseline contracts and ARM32's cannot,
-# and both behaviours are the ones being preserved.
-unsafe_fp='-Ofast|-ffast-math|-funsafe-math-optimizations|-fassociative-math|-freciprocal-math|-ffinite-math-only|-fno-signed-zeros|-fsingle-precision-constant|-fcx-limited-range|-ffp-contract=off|-mfpmath='
+# toolchains set them, and so is -ffp-contract=off, which the top-level
+# CMakeLists.txt sets for every target.
+unsafe_fp='-Ofast|-ffast-math|-funsafe-math-optimizations|-fassociative-math|-freciprocal-math|-ffinite-math-only|-fno-signed-zeros|-fsingle-precision-constant|-fcx-limited-range|-ffp-contract=fast|-mfpmath='
 
 for o in "${objects[@]}"; do
   line=$("$readelf" -p .GCC.command.line "$o" 2>/dev/null |

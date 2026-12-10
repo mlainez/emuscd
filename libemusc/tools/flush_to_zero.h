@@ -22,9 +22,8 @@
 // ARM: the FZ bit (bit 24) of FPSCR on 32-bit ARM and of FPCR on AArch64.
 // It flushes denormal inputs as well as results, and judges a result tiny
 // before rounding where x86 judges it after, so a result at the very bottom
-// of the normal range can flush on ARM and not on x86. 32-bit ARM renders the
-// same bytes as x86-64 with it; AArch64, whose fused multiply-adds already
-// give it its own output, changes in a few rare samples.
+// of the normal range can flush on ARM and not on x86; none does in the
+// demo corpus, where both ARM builds render the same bytes as x86-64.
 //
 // Process-level CPU state, so it lives in each host tool's own startup, not
 // in the library; threads created afterwards inherit it, and libemusc's

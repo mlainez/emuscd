@@ -20,6 +20,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   endif()
 endif()
 
+# No multiply-add contraction anywhere. A compiler that fuses a multiply and
+# an add into one rounding decides which to fuse from the code around them,
+# so two forms of one computation - a block path and its per-sample twin, or
+# this tree and the last - would round differently on any target with a fused
+# multiply-add (ARM64, x86-64-v3, a -march=native build) and only there. With
+# contraction off, every target computes what the source says, and they all
+# render the same bytes.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-ffp-contract=off)
+endif()
+
 # Link-time optimization for Release builds, on every target defined below:
 # the libraries, and the tools and tests that compile engine sources directly.
 # Rendered output is byte-identical with and without it on the native GCC and

@@ -29,10 +29,9 @@ set(CMAKE_LIBRARY_ARCHITECTURE aarch64-linux-gnu)
 # recorded switches, sees a deliberate choice rather than a default that
 # could move.
 #
-# Unlike ARM32, this baseline HAS a fused multiply-add and gcc contracts with
-# it. That is the arithmetic this architecture already produces, so
-# -ffp-contract is left alone: forcing it off would change ARM64's results
-# rather than optimize them.
+# Unlike ARM32, this baseline HAS a fused multiply-add. The top-level
+# CMakeLists.txt turns contraction off for every target, so this build
+# computes as the others do and renders the same bytes as x86-64.
 #
 # -fno-math-errno, -fno-trapping-math and -fno-signaling-nans are the parts
 # of -ffast-math that skip errno/exception bookkeeping without changing any
