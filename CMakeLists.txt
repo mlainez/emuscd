@@ -43,6 +43,42 @@ elseif(EMUSC_MULTI_CONFIG OR CMAKE_BUILD_TYPE STREQUAL "Release")
   endif()
 endif()
 
+# Profile-guided optimization, in three steps on one build directory, because
+# a profile is matched to the object files by their path:
+#   cmake -B build -DCMAKE_BUILD_TYPE=Release -DEMUSC_PGO=generate
+#   cmake --build build && cmake/pgo-train.sh build <rom-dir> sc88=song.mid ...
+#   cmake -B build -DEMUSC_PGO=use && cmake --build build
+# It needs ROMs and MIDI files to train on, so no packaged build uses it.
+# Rendered output is byte-identical with and without it on the native GCC and
+# MinGW 32-bit toolchains; what it buys depends on the device and on how
+# close the training songs are to what is played.
+set(EMUSC_PGO "off" CACHE STRING
+  "Profile-guided optimization: off, generate (instrument) or use (a profile)")
+set_property(CACHE EMUSC_PGO PROPERTY STRINGS off generate use)
+set(EMUSC_PGO_DIR "${CMAKE_BINARY_DIR}/pgo" CACHE PATH
+  "Where EMUSC_PGO=generate writes its profile and EMUSC_PGO=use reads it")
+if(NOT EMUSC_PGO STREQUAL "off")
+  if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    message(FATAL_ERROR "EMUSC_PGO is implemented for GCC only")
+  endif()
+  if(EMUSC_PGO STREQUAL "generate")
+    # Counters are updated without locking: train on one thread.
+    add_compile_options(-fprofile-generate -fprofile-update=single
+      "-fprofile-dir=${EMUSC_PGO_DIR}")
+    foreach(kind EXE SHARED)
+      set(CMAKE_${kind}_LINKER_FLAGS
+        "${CMAKE_${kind}_LINKER_FLAGS} -fprofile-generate")
+    endforeach()
+  elseif(EMUSC_PGO STREQUAL "use")
+    # A file the training never ran has no profile and is compiled as usual.
+    add_compile_options(-fprofile-use "-fprofile-dir=${EMUSC_PGO_DIR}"
+      -fprofile-correction -Wno-missing-profile)
+  else()
+    message(FATAL_ERROR "EMUSC_PGO must be off, generate or use")
+  endif()
+  message(STATUS "Profile-guided optimization: ${EMUSC_PGO} (${EMUSC_PGO_DIR})")
+endif()
+
 add_subdirectory(libemusc)
 
 # emuscd/ holds the realtime MIDI daemon for both platforms it's built on:

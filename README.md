@@ -257,6 +257,25 @@ emusc-winmidi --device sc55mkii --midi-in "loopMIDI Port"
 `emusc-winmidi --help` covers `--wave-out`, `--rate`, `--block` and `--latency`,
 which parallel emuscd's own `--pcm`/`--rate`/`--block`/`--latency`.
 
+### Profile-guided optimization (optional)
+
+A GCC build can be optimized against a profile of the engine actually
+rendering, with `-DEMUSC_PGO`. It takes three steps on one build directory,
+and ROMs and MIDI files to train on, so no packaged build uses it:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DEMUSC_PGO=generate
+cmake --build build
+cmake/pgo-train.sh build /path/to/roms sc88=dense.mid jv1080=other.mid sc55=third.mid
+cmake -B build -DEMUSC_PGO=use
+cmake --build build
+```
+
+Train every device the build will play, on dense songs; a device with no
+profile is compiled as usual. For a cross build set `PGO_RUNNER` (`wine`,
+`qemu-arm -L /usr/arm-linux-gnueabihf`, ...). Rendered output is byte-identical
+with and without it.
+
 ### Nightly builds
 
 CI (`.github/workflows/main.yml`) automatically builds six architecture
