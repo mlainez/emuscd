@@ -30,6 +30,19 @@ struct xp_wave_bank {
   size_t size;
 };
 
+/* wave_loop_reads_double's answer for one decoded descriptor. */
+struct xp_loop_read {
+  struct xp_wave_descriptor descriptor;
+  uint32_t base_address;
+  size_t count;
+  bool reads_double;
+  bool used;
+};
+
+struct xp_loop_read_memo {
+  struct xp_loop_read entries[1024];
+};
+
 struct xp_renderer {
   struct xp_rom rom;
   struct xp_wave_bank banks[XP_WAVE_BANK_COUNT];
@@ -59,6 +72,11 @@ struct xp_renderer {
      takes the renderer const, can still update it. Null only when its
      allocation failed; note-on then decodes per voice. */
   struct xp_wave_cache *wave_cache;
+  /* What wave_loop_reads_double answered for each descriptor a note has
+     started on, owned like the wave cache and for the same reason a
+     pointer. Null only when its allocation failed; note-on then asks
+     every time. */
+  struct xp_loop_read_memo *loop_reads;
 };
 
 /* See send_gain/send_ok above. Keeps control_gain_q15's own bounds check
