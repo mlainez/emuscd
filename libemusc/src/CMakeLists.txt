@@ -135,6 +135,7 @@ set(EMUSC_SOURCES
   engines/xp/wave.h
   engines/xp/wave_cache.cc
   engines/xp/wave_cache.h
+  engines/xp/common/rest.h
   engines/xp/common/worker_pool.cc
   engines/xp/common/worker_pool.h)
 
@@ -289,6 +290,7 @@ if(BUILD_TESTING)
   xp_test(xp_delay_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/delay.cc engines/xp/reverb.cc engines/xp/rom.cc)
   xp_test(xp_eq_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/eq.cc engines/xp/rom.cc)
   xp_test(xp_output_test engines/xp/output.cc)
+  xp_test(xp_rest_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/chorus.cc engines/xp/delay.cc engines/xp/eq.cc engines/xp/output.cc engines/xp/reverb.cc engines/xp/rom.cc)
   xp_test(xp_worker_pool_test engines/xp/common/worker_pool.cc)
   xp_test(xp_jv1080_resample_test engines/xp/devices/jv1080_resample.cc
     engines/xp/common/worker_pool.cc)

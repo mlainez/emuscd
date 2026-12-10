@@ -91,9 +91,61 @@ int main()
   assert(out.hold_pos == 0);
   assert(out.dc_x[0] == 0.0f && out.dc_x[1] == 0.0f);
   assert(out.dc_y[0] == 0.0f && out.dc_y[1] == 0.0f);
-  for (i = 0; i < out.hold_taps; ++i) {
-    assert(out.hold_z[0][i] == 0.0f);
-    assert(out.hold_z[1][i] == 0.0f);
+  for (i = 0; i < 2 * out.hold_taps; ++i) {
+    assert(out.hold_z[i][0] == 0.0f);
+    assert(out.hold_z[i][1] == 0.0f);
+  }
+
+  /* The hold is a convolution of the DC-blocked signal with the taps in
+     order, newest frame first, and the two channels never mix. The
+     reference keeps a plain history instead of the stage's ring, so a tap
+     read from the wrong ring slot, a channel swap or a stale mirror copy
+     moves the result by far more than the tolerance; the tolerance only
+     allows for a multiply-add being fused in one build of the sum and not
+     in the other. */
+  {
+    enum { N = 500 };
+    static float in[N][2], dc[N][2], got[N * 2];
+    float x1[2] = {0.0f, 0.0f}, y1[2] = {0.0f, 0.0f};
+    unsigned seed = 12345u, n, ch, t;
+    for (n = 0; n < N; ++n)
+      for (ch = 0; ch < 2; ++ch) {
+        seed = seed * 1664525u + 1013904223u;
+        in[n][ch] = (float)(seed >> 8) / 8388608.0f - 1.0f;
+        dc[n][ch] = in[n][ch] - x1[ch] + out.dc_pole * y1[ch];
+        x1[ch] = in[n][ch];
+        y1[ch] = dc[n][ch];
+        got[n * 2 + ch] = in[n][ch];
+      }
+    output_process(&out, got, N);
+    for (n = 0; n < N; ++n)
+      for (ch = 0; ch < 2; ++ch) {
+        double want = 0.0;
+        for (t = 0; t < out.hold_taps && t <= n; ++t)
+          want += (double)out.hold[t] * (double)dc[n - t][ch];
+        assert(fabs((double)got[n * 2 + ch] - want) < 1e-5);
+      }
+
+    /* Where a block ends is not part of the result: the same frames cut
+       into blocks of every length from one up, including ones longer than
+       the ring, come out bit for bit as the single block did. */
+    {
+      static float cut[N * 2];
+      unsigned done = 0, len = 1;
+      output_reset(&out);
+      for (n = 0; n < N; ++n) {
+        cut[n * 2] = in[n][0];
+        cut[n * 2 + 1] = in[n][1];
+      }
+      while (done < N) {
+        unsigned run = len < N - done ? len : N - done;
+        output_process(&out, cut + done * 2, run);
+        done += run;
+        len = len * 2 + 1;
+      }
+      assert(memcmp(cut, got, sizeof cut) == 0);
+    }
+    output_reset(&out);
   }
 
   /* A null output disables processing rather than reporting failure - it

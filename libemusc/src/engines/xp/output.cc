@@ -4,6 +4,7 @@
 #include "output.h"
 
 #include "common/constants.h"
+#include "common/rest.h"
 #include "../common/dsp_kernels.h"
 
 #include <cmath>
@@ -339,35 +340,62 @@ void output_process(struct xp_output *out, float *stereo, size_t frames)
       out->dc_y[ch] = y;
       stereo[k * 2 + ch] = y;
     }
-  /* Tap t reads the sample t frames back, so the ring index walks down from
-     the newest one and wraps exactly once per pass. A modulo expresses that
-     walk in one expression, but costs a hardware divide per tap per channel:
-     63 per frame at 31 taps, 2.8 million a second at 44.1 kHz, on the path
-     every rendered frame passes through. The decrement below is the same
-     sequence without them.
+  /* Tap t reads the frame t back, which the mirrored ring keeps at
+     hold_pos + t, so the tap loop walks straight up through memory. Both
+     channels go through it together: their two sums never meet, and a
+     processor that cannot look a whole channel ahead still overlaps them.
 
-     Tap order, channel order and accumulation order are what this filter's
-     output is; none of the three may be reordered for speed. */
-  const unsigned taps = out->hold_taps;
-  const unsigned last = taps - 1;
-  /* Read through locals: `stereo` is a float pointer too, so the compiler
-     would otherwise reload the taps and the ring after every store to it. */
+     Tap order and each channel's own accumulation order are what this
+     filter's output is; neither may be reordered for speed. */
+  const unsigned taps = XP_OUTPUT_HOLD_TAPS;
+  /* Read through a local: `stereo` is a float pointer too, so the compiler
+     would otherwise reload the taps after every store to it. */
   const float *const hold = out->hold;
+  unsigned pos = out->hold_pos;
   for (size_t k = 0; k < frames; ++k) {
-    unsigned pos = out->hold_pos;
-    for (unsigned ch = 0; ch < 2; ++ch) {
-      float *const z = out->hold_z[ch];
-      float acc = 0.0f;
-      unsigned idx = pos;
-      z[pos] = stereo[k * 2 + ch];
-      for (unsigned t = 0; t < taps; ++t) {
-        acc += hold[t] * z[idx];
-        idx = idx ? idx - 1 : last;
-      }
-      stereo[k * 2 + ch] = acc;
+    const float left = stereo[k * 2];
+    const float right = stereo[k * 2 + 1];
+    pos = pos ? pos - 1 : taps - 1;
+    out->hold_z[pos][0] = left;
+    out->hold_z[pos][1] = right;
+    out->hold_z[pos + taps][0] = left;
+    out->hold_z[pos + taps][1] = right;
+    const float *const z = out->hold_z[pos];
+    float accLeft = 0.0f;
+    float accRight = 0.0f;
+    for (unsigned t = 0; t < taps; ++t) {
+      const float h = hold[t];
+      accLeft += h * z[t * 2];
+      accRight += h * z[t * 2 + 1];
     }
-    out->hold_pos = (pos == last) ? 0 : pos + 1;
+    stereo[k * 2] = accLeft;
+    stereo[k * 2 + 1] = accRight;
   }
+  out->hold_pos = pos;
+}
+
+bool output_idle(struct xp_output *out, float *stereo, size_t frames)
+{
+  if (!out || !out->enabled || !stereo)
+    return false;
+  if (!all_zero(stereo, frames * 2u))
+    return false;
+  for (unsigned i = 0; i < out->sections; ++i) {
+    const struct xp_output_biquad *b = &out->section[i];
+    if (!all_zero(b->x1, 2) || !all_zero(b->x2, 2) || !all_zero(b->y1, 2) ||
+        !all_zero(b->y2, 2))
+      return false;
+  }
+  if (!all_zero(out->dc_x, 2) || !all_zero(out->dc_y, 2) ||
+      !all_zero(&out->hold_z[0][0], 2u * 2u * XP_OUTPUT_HOLD_TAPS))
+    return false;
+  /* Every sum in the hold starts from +0 and adds products of zeros, and
+     +0 plus a zero of either sign is +0. */
+  for (size_t i = 0; i < frames * 2u; ++i)
+    stereo[i] = 0.0f;
+  out->hold_pos =
+    (unsigned)ring_back(out->hold_pos, frames, XP_OUTPUT_HOLD_TAPS);
+  return true;
 }
 
 }}  // namespace EmuSC::Xp

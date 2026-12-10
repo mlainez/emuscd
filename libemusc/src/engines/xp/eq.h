@@ -63,6 +63,13 @@ void eq_reset(struct xp_eq *eq);
 /* In place, on an interleaved stereo buffer. */
 void eq_process(struct xp_eq *eq, float *stereo, size_t frames);
 
+/* True when the equaliser is enabled and at rest and `stereo` is `frames`
+   of zeros (common/rest.h). It has no position to step, so nothing is
+   done; eq_process() would have turned the block into zeros of its own,
+   and a caller may leave the block as it is only where the sign of a zero
+   cannot reach its output. */
+bool eq_idle(const struct xp_eq *eq, const float *stereo, size_t frames);
+
 }}  // namespace EmuSC::Xp
 #endif
 

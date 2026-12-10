@@ -3,6 +3,7 @@
 #define EMUSC_XP_CHORUS_H
 
 #include "rom.h"
+#include "common/rest.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -62,6 +63,8 @@ struct xp_chorus {
   double fb_hp_coefficient;
   double fb_hp_x1, fb_hp_y1;
   bool active;
+  /* See common/rest.h. Kept by chorus_idle(); chorus_process() ends it. */
+  struct xp_rest rest;
 };
 
 #ifdef __cplusplus
@@ -103,6 +106,18 @@ void chorus_set_params(const struct xp_rom *rom, struct xp_chorus *ch,
  * mix, from a mono send bus. */
 void chorus_process(struct xp_chorus *ch, const float *send, float *stereo,
                      size_t frames);
+
+/* True when the chorus is at rest and `send` is `frames` of zeros
+   (common/rest.h): the line position and the sweep's phase are then
+   stepped past the block and chorus_process() must not be called for it.
+   What that call would have added to the mix is a zero in every frame, so
+   a caller may use this only where the sign of a zero in the mix cannot
+   reach its output. False means nothing was done and the block is
+   chorus_process()'s; it is always false in a build whose doubles are
+   evaluated in a wider format, where the phase cannot be stepped exactly
+   from outside that function. Anything that writes the chorus's state
+   other than through this file's functions has to clear `rest` as well. */
+bool chorus_idle(struct xp_chorus *ch, const float *send, size_t frames);
 
 }}  // namespace EmuSC::Xp
 #endif

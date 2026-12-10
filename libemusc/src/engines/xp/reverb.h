@@ -3,6 +3,7 @@
 #define EMUSC_XP_REVERB_H
 
 #include "rom.h"
+#include "common/rest.h"
 #include "devices/sc88.h"
 
 #include <stdbool.h>
@@ -104,6 +105,8 @@ struct xp_reverb {
   float wet_gain_left, wet_gain_right;
   double output_rate;
   bool active;
+  /* See common/rest.h. Kept by reverb_idle(); reverb_process() ends it. */
+  struct xp_rest rest;
 };
 
 #ifdef __cplusplus
@@ -154,6 +157,16 @@ void reverb_set_predelay(struct xp_reverb *rv, uint8_t milliseconds);
  * already holds the dry mix, from a mono send bus. */
 void reverb_process(struct xp_reverb *rv, const float *send, float *stereo,
                      size_t frames);
+
+/* True when the reverb is at rest and `send` is `frames` of zeros
+   (common/rest.h): the positions are then stepped past the block and
+   reverb_process() must not be called for it. What that call would have
+   added to the mix is a zero in every frame, so a caller may use this only
+   where the sign of a zero in the mix cannot reach its output. False means
+   nothing was done and the block is reverb_process()'s. Anything that
+   writes the reverb's state other than through this file's functions has
+   to clear `rest` as well. */
+bool reverb_idle(struct xp_reverb *rv, const float *send, size_t frames);
 
 }}  // namespace EmuSC::Xp
 #endif
