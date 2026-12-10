@@ -88,6 +88,12 @@ bool oscillator_init(const struct XpDeviceProfile *profile,
                       uint32_t pitchWord, double outputRate,
                       enum xp_fractional_wrap wrap);
 bool oscillator_next(struct xp_oscillator *oscillator, float *sample);
+/* Up to `count` consecutive oscillator_next samples, bit for bit, without
+ * its per-sample addressing wherever a run of them reads neighbouring
+ * frames of one pass. Returns how many it produced: fewer than `count`
+ * exactly where oscillator_next would have returned false. */
+size_t oscillator_render(struct xp_oscillator *oscillator, float *samples,
+                          size_t count);
 
 }}  // namespace EmuSC::Xp
 #endif

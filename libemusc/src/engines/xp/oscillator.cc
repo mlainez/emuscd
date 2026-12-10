@@ -628,53 +628,99 @@ float bspline4(double fraction, float left, float value0, float value1,
 }
 #endif
 
-}  // namespace
+/* The accumulator in the representation the tier in force advances, and
+   the three things the read asks of it. */
+#ifdef EMUSC_LEGACY_DSP_FAST
+typedef uint64_t Phase;
+typedef float Fraction;
 
-bool oscillator_next(struct xp_oscillator *oscillator, float *sample)
+inline Phase load_phase(const struct xp_oscillator *oscillator)
 {
-  if (!oscillator || !sample || oscillator->ended)
-    return false;
-#ifdef EMUSC_LEGACY_DSP_FAST
-  /* The index is the accumulator's high half and the fraction its low
-     half: no conversion, and so none of the FPU control-word juggling a
-     double-to-integer cast costs on the 32-bit x87 target. The fraction
-     is taken to kPhaseFloatFractionBits, every one of which a float's
-     significand holds exactly, so this carries as much of it as the float
-     kernel below can use. The accumulator itself keeps all of
-     kPhaseFractionBits, which is what the playback rate rides on. */
-  const size_t index = (size_t)(oscillator->phase_fixed >> kPhaseFractionBits);
-  const float fraction =
-    (float)(int32_t)((oscillator->phase_fixed >>
-                      (kPhaseFractionBits - kPhaseFloatFractionBits)) &
-                     ((UINT32_C(1) << kPhaseFloatFractionBits) - 1)) *
-    (1.0f / (float)(UINT32_C(1) << kPhaseFloatFractionBits));
-#else
-  /* oscillator->phase is provably never negative: it starts at 0.0,
-     advances by a non-negative step (pitch_word_rate can't return a
-     negative rate), and every wrapped_phase branch also returns a
-     non-negative value. A truncating cast of a non-negative double is
-     the same integer as std::floor of it, so this skips std::floor's
-     FPU-control-word juggling (real cost on the 32-bit x87 target;
-     invisible on x86-64, which lowers std::floor to a single SSE2
-     instruction) for a value that already truncates to the same place. */
-  const size_t index = (size_t)oscillator->phase;
-  const double fraction = oscillator->phase - (double)index;
-#endif
-  float left, value0, value1, right;
-  if (!plain_taps(oscillator, index, &left, &value0, &value1, &right)) {
-    if (!value_at(oscillator, index, &value0) ||
-        !value_at(oscillator, index + 1, &value1))
-      return false;
-    left = outer_tap(oscillator, index, true, value0);
-    right = outer_tap(oscillator, index + 1, false, value1);
-  }
-#ifdef EMUSC_LEGACY_DSP_FAST
-  *sample = bspline4(fraction, left, value0, value1, right);
+  return oscillator->phase_fixed;
+}
 
-  oscillator->phase_fixed += oscillator->step_fixed;
+inline Phase load_step(const struct xp_oscillator *oscillator)
+{
+  return oscillator->step_fixed;
+}
+
+inline void store_phase(struct xp_oscillator *oscillator, Phase phase)
+{
+  oscillator->phase_fixed = phase;
+}
+
+/* The index is the accumulator's high half and the fraction its low
+   half: no conversion, and so none of the FPU control-word juggling a
+   double-to-integer cast costs on the 32-bit x87 target. */
+inline size_t phase_index(Phase phase)
+{
+  return (size_t)(phase >> kPhaseFractionBits);
+}
+
+/* The fraction is taken to kPhaseFloatFractionBits, every one of which a
+   float's significand holds exactly, so this carries as much of it as the
+   float kernel can use. The accumulator itself keeps all of
+   kPhaseFractionBits, which is what the playback rate rides on. */
+inline Fraction phase_fraction(Phase phase, size_t)
+{
+  return (float)(int32_t)((phase >>
+                           (kPhaseFractionBits - kPhaseFloatFractionBits)) &
+                          ((UINT32_C(1) << kPhaseFloatFractionBits) - 1)) *
+    (1.0f / (float)(UINT32_C(1) << kPhaseFloatFractionBits));
+}
+
+inline bool phase_reached(Phase phase, size_t count)
+{
+  return (phase >> kPhaseFractionBits) >= (uint64_t)count;
+}
+#else
+typedef double Phase;
+typedef double Fraction;
+
+inline Phase load_phase(const struct xp_oscillator *oscillator)
+{
+  return oscillator->phase;
+}
+
+inline Phase load_step(const struct xp_oscillator *oscillator)
+{
+  return oscillator->step;
+}
+
+inline void store_phase(struct xp_oscillator *oscillator, Phase phase)
+{
+  oscillator->phase = phase;
+}
+
+/* The phase is never negative: it starts at 0.0, advances by a
+   non-negative step (pitch_word_rate cannot return a negative rate), and
+   every wrapped_phase branch returns a non-negative value. A truncating
+   cast of a non-negative double is the same integer as std::floor of it,
+   without std::floor's FPU-control-word juggling on the 32-bit x87
+   target. */
+inline size_t phase_index(Phase phase)
+{
+  return (size_t)phase;
+}
+
+inline Fraction phase_fraction(Phase phase, size_t index)
+{
+  return phase - (double)index;
+}
+
+inline bool phase_reached(Phase phase, size_t count)
+{
+  return phase >= (double)count;
+}
+#endif
+
+/* The accumulator after a step: out of the initial pass into the cycle,
+   round the cycle, or off the end of a one-shot. */
+inline void carry_phase(struct xp_oscillator *oscillator)
+{
+#ifdef EMUSC_LEGACY_DSP_FAST
   if (oscillator->initial &&
-      (oscillator->phase_fixed >> kPhaseFractionBits) >=
-        (uint64_t)oscillator->initial_count) {
+      phase_reached(oscillator->phase_fixed, oscillator->initial_count)) {
     const uint64_t overflow = oscillator->phase_fixed -
       ((uint64_t)oscillator->initial_count << kPhaseFractionBits);
     if (!oscillator->cycle_count) {
@@ -684,16 +730,13 @@ bool oscillator_next(struct xp_oscillator *oscillator, float *sample)
       oscillator->phase_fixed = wrapped_phase_fixed(oscillator, overflow);
     }
   } else if (!oscillator->initial &&
-             (oscillator->phase_fixed >> kPhaseFractionBits) >=
-               (uint64_t)oscillator->cycle_count) {
+             phase_reached(oscillator->phase_fixed,
+                           oscillator->cycle_count)) {
     oscillator->phase_fixed = wrapped_phase_fixed(
       oscillator, oscillator->phase_fixed -
         ((uint64_t)oscillator->cycle_count << kPhaseFractionBits));
   }
 #else
-  *sample = bspline4(fraction, left, value0, value1, right);
-
-  oscillator->phase += oscillator->step;
   if (oscillator->initial &&
       oscillator->phase >= (double)oscillator->initial_count) {
     double overflow = oscillator->phase - oscillator->initial_count;
@@ -709,7 +752,203 @@ bool oscillator_next(struct xp_oscillator *oscillator, float *sample)
       oscillator, oscillator->phase - oscillator->cycle_count);
   }
 #endif
+}
+
+/* The positions of the pass the phase is in at which plain_taps answers:
+   its conditions solved for the index once, so a run of output samples
+   inside them tests one range instead of all of them again. Tap k of
+   position i is pcm24[offset + i + k] where the pass ascends and
+   pcm24[offset - i - k] where it descends. */
+struct PlainRun {
+  size_t first;      /* the positions are [first, first + width] */
+  size_t width;
+  ptrdiff_t offset;
+  bool descending;
+  bool reflect;
+};
+
+inline bool plain_run(const struct xp_oscillator *oscillator, size_t index,
+                      struct PlainRun *run)
+{
+  int64_t first = 1, last, offset;
+  bool descending = false, reflect = false;
+  const int64_t base = (int64_t)oscillator->pcm_base;
+  if (oscillator->initial) {
+    descending = oscillator->mode == XP_WAVE_REVERSE_ONE_SHOT;
+    last = (int64_t)oscillator->initial_count - 3;
+    offset = (int64_t)oscillator->start + (descending ? 1 : -1) - base;
+  } else {
+    const int64_t span = (int64_t)(oscillator->end - oscillator->loop) + 1;
+    last = (int64_t)oscillator->cycle_count - 3;
+    if (oscillator->mode == XP_WAVE_FORWARD_LOOP) {
+      offset = (int64_t)oscillator->loop - 1 - base;
+    } else if (oscillator->mode != XP_WAVE_PING_PONG_LOOP) {
+      return false;
+    } else if ((int64_t)index + 2 < span) {
+      if (last > span - 3)
+        last = span - 3;
+      descending = reflect = true;
+      offset = (int64_t)oscillator->end - base;
+    } else if ((int64_t)index - 1 >= span) {
+      first = span + 1;
+      offset = (int64_t)oscillator->loop - 1 - span - base;
+    } else {
+      return false;
+    }
+  }
+  /* All four taps inside the decoded data. */
+  const int64_t count = (int64_t)oscillator->pcm_count;
+  if (descending) {
+    if (last > offset - 3)
+      last = offset - 3;
+    if (first < offset - (count - 1))
+      first = offset - (count - 1);
+  } else {
+    if (first < -offset)
+      first = -offset;
+    if (last > count - 4 - offset)
+      last = count - 4 - offset;
+  }
+  if (first > last || (int64_t)index < first || (int64_t)index > last)
+    return false;
+  run->first = (size_t)first;
+  run->width = (size_t)(last - first);
+  run->offset = (ptrdiff_t)offset;
+  run->descending = descending;
+  run->reflect = reflect;
   return true;
+}
+
+/* The four taps of a position inside a PlainRun, as plain_taps reads
+   them. */
+struct AscendingTaps {
+  const int32_t *pcm;
+  ptrdiff_t offset;
+  inline void operator()(size_t index, float *taps) const
+  {
+    const int32_t *at = pcm + (offset + (ptrdiff_t)index);
+    for (int k = 0; k < 4; ++k)
+      taps[k] = (float)at[k];
+  }
+};
+
+struct DescendingTaps {
+  const int32_t *pcm;
+  ptrdiff_t offset;
+  inline void operator()(size_t index, float *taps) const
+  {
+    const int32_t *at = pcm + (offset - (ptrdiff_t)index);
+    for (int k = 0; k < 4; ++k)
+      taps[k] = (float)at[-k];
+  }
+};
+
+struct ReflectedTaps {
+  const int32_t *pcm;
+  ptrdiff_t offset;
+  float anchor;
+  inline void operator()(size_t index, float *taps) const
+  {
+    const int32_t *at = pcm + (offset - (ptrdiff_t)index);
+    for (int k = 0; k < 4; ++k)
+      taps[k] = 2.0f * anchor - (float)at[-k];
+  }
+};
+
+/* Output samples from the phase onward for as long as it stays inside
+   `run` and short of `limit`, the end of the pass. Each is the sample
+   oscillator_next produces there, by the same arithmetic in the same
+   order. `crossed` says the last step took the phase to the limit, which
+   leaves it for carry_phase. */
+template <typename Taps>
+inline size_t render_run(struct xp_oscillator *oscillator,
+                         const struct PlainRun &run, size_t limit,
+                         const Taps &read, float *out, size_t count,
+                         bool *crossed)
+{
+  Phase phase = load_phase(oscillator);
+  const Phase step = load_step(oscillator);
+  size_t produced = 0;
+  while (produced < count) {
+    const size_t index = phase_index(phase);
+    if (index - run.first > run.width)
+      break;
+    float taps[4];
+    read(index, taps);
+    out[produced++] = bspline4(phase_fraction(phase, index), taps[0],
+                               taps[1], taps[2], taps[3]);
+    phase += step;
+    if (phase_reached(phase, limit)) {
+      *crossed = true;
+      break;
+    }
+  }
+  store_phase(oscillator, phase);
+  return produced;
+}
+
+}  // namespace
+
+bool oscillator_next(struct xp_oscillator *oscillator, float *sample)
+{
+  if (!oscillator || !sample || oscillator->ended)
+    return false;
+  const size_t index = phase_index(load_phase(oscillator));
+  const Fraction fraction = phase_fraction(load_phase(oscillator), index);
+  float left, value0, value1, right;
+  if (!plain_taps(oscillator, index, &left, &value0, &value1, &right)) {
+    if (!value_at(oscillator, index, &value0) ||
+        !value_at(oscillator, index + 1, &value1))
+      return false;
+    left = outer_tap(oscillator, index, true, value0);
+    right = outer_tap(oscillator, index + 1, false, value1);
+  }
+  *sample = bspline4(fraction, left, value0, value1, right);
+  store_phase(oscillator, load_phase(oscillator) + load_step(oscillator));
+  carry_phase(oscillator);
+  return true;
+}
+
+size_t oscillator_render(struct xp_oscillator *oscillator, float *samples,
+                          size_t count)
+{
+  size_t produced = 0;
+  if (!oscillator || !samples)
+    return 0;
+  while (produced < count && !oscillator->ended) {
+    struct PlainRun run;
+    if (!plain_run(oscillator, phase_index(load_phase(oscillator)), &run)) {
+      /* A position plain_taps does not answer: the first of a pass, the
+         last two, a ping-pong's turn. */
+      if (!oscillator_next(oscillator, samples + produced))
+        break;
+      ++produced;
+      continue;
+    }
+    const size_t limit = oscillator->initial
+      ? oscillator->initial_count : oscillator->cycle_count;
+    const int32_t *pcm = oscillator->pcm24;
+    float *out = samples + produced;
+    const size_t room = count - produced;
+    bool crossed = false;
+    if (run.reflect)
+      produced += render_run(
+        oscillator, run, limit,
+        ReflectedTaps{pcm, run.offset,
+                      (float)pcm[oscillator->end - oscillator->pcm_base]},
+        out, room, &crossed);
+    else if (run.descending)
+      produced += render_run(oscillator, run, limit,
+                             DescendingTaps{pcm, run.offset}, out, room,
+                             &crossed);
+    else
+      produced += render_run(oscillator, run, limit,
+                             AscendingTaps{pcm, run.offset}, out, room,
+                             &crossed);
+    if (crossed)
+      carry_phase(oscillator);
+  }
+  return produced;
 }
 
 }}  // namespace EmuSC::Xp
