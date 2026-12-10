@@ -89,13 +89,14 @@ endif()
 # library's transcendental functions. These belong together - the flag alone
 # changes rendered output - so one option switches them all.
 #
-# Off by default everywhere, because it is not byte-exact: on the MinGW
-# 32-bit toolchain (-march=pentium3 -mfpmath=sse) the SC-55, SC-55mkII,
-# JV-880 and SC-88 render the same bytes with it as without, and the JV-1080
-# differs by one 16-bit step on two of its three demo songs, in 158 of 9.2
-# million samples and 51 of 10.8 million. Rendering takes 19% to 55% less
-# CPU time with it there, depending on the device. Pass
-# -DEMUSC_X87_DOUBLE_PRECISION=ON with that toolchain file to build it.
+# On by default only with the MinGW 32-bit toolchain (-march=pentium3
+# -mfpmath=sse), which sets it; off everywhere else. It is not byte-exact
+# against a build without it: there the SC-55, SC-55mkII, JV-880 and SC-88
+# render the same bytes with it as without, and the JV-1080 differs by one
+# 16-bit step on two of its three demo songs, in 158 of 9.2 million samples
+# and 51 of 10.8 million. Rendering takes 19% to 55% less CPU time with it
+# there, depending on the device. -DEMUSC_X87_DOUBLE_PRECISION=OFF builds
+# that toolchain without it.
 option(EMUSC_X87_DOUBLE_PRECISION
   "Round x87 arithmetic to double by precision control (32-bit x86, GCC)" OFF)
 if(EMUSC_X87_DOUBLE_PRECISION)

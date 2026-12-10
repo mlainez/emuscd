@@ -29,6 +29,12 @@ set(CMAKE_RC_COMPILER i686-w64-mingw32-windres)
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=pentium3 -mtune=generic -mfpmath=sse -O3 -pipe -fno-math-errno -fno-trapping-math -fno-signaling-nans")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=pentium3 -mtune=generic -mfpmath=sse -O3 -pipe -fno-math-errno -fno-trapping-math -fno-signaling-nans")
 
+# SSE1 has no double arithmetic, so doubles stay on the x87: round them by
+# its precision control rather than by a store and reload after every
+# operation (see EMUSC_X87_DOUBLE_PRECISION in the top-level CMakeLists.txt).
+set(EMUSC_X87_DOUBLE_PRECISION ON CACHE BOOL
+  "Round x87 arithmetic to double by precision control (32-bit x86, GCC)")
+
 set(CMAKE_FIND_ROOT_PATH /usr/i686-w64-mingw32)
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
