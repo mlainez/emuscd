@@ -1800,7 +1800,10 @@ void renderSegments(struct xp_engine *engine, float *stereo, float *send,
       if (done + n >= frames || n >= XP_ENGINE_SEGMENT_FRAMES)
         break;
       double clocks = engine->scheduler_clocks + clockStep;
-      if ((unsigned)(clocks / kXpControlPeriodClocks))
+      /* runScheduler's own test, the whole periods in the clock, without
+         its division: a clock short of one period divides to less than
+         one, and one at or past it to at least one. */
+      if (clocks >= kXpControlPeriodClocks)
         break;
       engine->scheduler_clocks = clocks;
     }

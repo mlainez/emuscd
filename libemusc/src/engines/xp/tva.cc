@@ -250,12 +250,12 @@ uint32_t stage_point(const struct xp_tva_envelope *envelope, unsigned stage,
                       double periods)
 {
   double progress = tva_curve_progress(envelope->curves + stage, periods);
-  double start = (double)envelope->start_q17;
+  double start = xp_uint32_to_double(envelope->start_q17);
   double value = start +
-    progress * ((double)envelope->targets_q17[stage] - start);
+    progress * (xp_uint32_to_double(envelope->targets_q17[stage]) - start);
   if (value <= 0.0)
     return 0;
-  return (uint32_t)(value + 0.5);
+  return xp_truncate_to_uint32(value + 0.5);
 }
 
 }  // namespace
@@ -553,7 +553,8 @@ uint32_t tva_envelope_render_q17(const struct xp_rom *rom,
   else if (periodFraction > 1.0)
     periodFraction = 1.0;
   struct xp_tva_recurrence *r = &envelope->recurrence;
-  const double target = (double)envelope->targets_q17[envelope->stage];
+  const double target =
+    xp_uint32_to_double(envelope->targets_q17[envelope->stage]);
   /* The cache carries only inside the stage and the control period it was
      built in. `stage` and `stage_periods` say which those are;
      tva_envelope_advance clears the flag as it moves them, and the
@@ -576,7 +577,7 @@ uint32_t tva_envelope_render_q17(const struct xp_rom *rom,
     const double q = curve->rate * (envelope->stage_periods + periodFraction);
     r->residual = q >= 40.0
       ? 0.0
-      : ((double)envelope->start_q17 - target) * std::exp(-q);
+      : (xp_uint32_to_double(envelope->start_q17) - target) * std::exp(-q);
     if (r->ratio_rate != curve->rate || r->step != fractionStep) {
       r->ratio = std::exp(-curve->rate * fractionStep);
       r->ratio_rate = curve->rate;
@@ -590,7 +591,7 @@ uint32_t tva_envelope_render_q17(const struct xp_rom *rom,
   const double value = target + r->residual;
   if (value <= 0.0)
     return 0;
-  return (uint32_t)(value + 0.5);
+  return xp_truncate_to_uint32(value + 0.5);
 #endif
 }
 

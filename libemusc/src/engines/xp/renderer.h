@@ -17,6 +17,8 @@
 #include <stdint.h>
 
 #ifdef __cplusplus
+#include "common/float_convert.h"
+
 #include <cmath>
 #endif
 
@@ -209,10 +211,10 @@ static inline double xp_static_gain_progress(double period_fraction)
 static inline uint32_t xp_render_static_gain_q17_from_progress(
   const struct xp_render_component *component, double progress)
 {
-  const double from = (double)component->static_gain_current_q17;
-  const double to = (double)component->static_gain_q17;
+  const double from = xp_uint32_to_double(component->static_gain_current_q17);
+  const double to = xp_uint32_to_double(component->static_gain_q17);
   const double value = from + progress * (to - from);
-  return value <= 0.0 ? 0u : (uint32_t)(value + 0.5);
+  return value <= 0.0 ? 0u : xp_truncate_to_uint32(value + 0.5);
 }
 
 /* Where the chip's amplitude register stands `period_fraction` of the way
