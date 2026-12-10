@@ -1089,7 +1089,18 @@ struct Engine {
   /* Parts whose records changed since their waves were last queued, bit
      kParts for the rhythm set. */
   uint32_t prefetch_parts;
+  /* Where `prefetch` has no thread, the spans it would have been given:
+     a ring the render call works through one span at a time, so that a
+     patch's waves are still decoded ahead of its notes and no single
+     call pays for more than one. Null where there is a thread. */
+  BackgroundWorker::Item *prefetch_ring;
+  unsigned prefetch_ring_head;
+  unsigned prefetch_ring_count;
 };
+
+/* Spans `prefetch_ring` holds; a full ring drops what is queued next,
+   which leaves that span to the note that needs it. */
+const unsigned kPrefetchRing = 1024u;
 
 void voice_batch_free(struct VoiceBatch *batch);
 
@@ -2932,6 +2943,21 @@ bool span_set_add(struct SpanSet *set, const BackgroundWorker::Item &item)
   return true;
 }
 
+/* Hands a span to the prefetch thread, or to the ring where there is
+   none. */
+void queue_span(struct Engine *engine, const BackgroundWorker::Item &item)
+{
+  if (!engine->prefetch_ring) {
+    engine->prefetch->post(item);
+    return;
+  }
+  if (engine->prefetch_ring_count == kPrefetchRing)
+    return;
+  engine->prefetch_ring[(engine->prefetch_ring_head +
+                         engine->prefetch_ring_count) % kPrefetchRing] = item;
+  ++engine->prefetch_ring_count;
+}
+
 /* Every span a record can decode at any key, each queued once. */
 void queue_record(struct Engine *engine, const struct XpVoiceFieldMap *fields,
                   const uint8_t *record, int keyShift, struct SpanSet *seen,
@@ -2943,7 +2969,7 @@ void queue_record(struct Engine *engine, const struct XpVoiceFieldMap *fields,
                                   &item.a, &item.b, &item.c))
       continue;
     if (span_set_add(seen, item))
-      engine->prefetch->post(item);
+      queue_span(engine, item);
   }
 }
 
@@ -2977,6 +3003,16 @@ void queue_prefetch(struct Engine *engine)
       queue_record(engine, &profile->rhythmNoteFields, engine->rhythm.note[k],
                    0, &seen, profile->rhythmFirstKey + k, 1u);
   }
+}
+
+/* One span off the ring and into the cache, on the calling thread. */
+void prefetch_from_ring(struct Engine *engine)
+{
+  const BackgroundWorker::Item item =
+    engine->prefetch_ring[engine->prefetch_ring_head];
+  engine->prefetch_ring_head = (engine->prefetch_ring_head + 1u) % kPrefetchRing;
+  --engine->prefetch_ring_count;
+  prefetch_wave(engine, item);
 }
 
 /* Load a factory patch into a part, which is what a program change does
@@ -3092,6 +3128,12 @@ bool engine_create(void **state, const struct xp_rom *rom,
   engine->prefetch = new (std::nothrow) BackgroundWorker(prefetch_wave,
                                                         engine);
   engine->wave_cache.guard = engine->prefetch;
+  /* A worker with no thread takes nothing, this span included: no bank
+     has its number, so a worker that does take it decodes nothing. */
+  const BackgroundWorker::Item none = { XP_WAVE_BANK_COUNT, 0u, 0u };
+  if (engine->prefetch && !engine->prefetch->post(none))
+    engine->prefetch_ring = (BackgroundWorker::Item *)
+      std::malloc(kPrefetchRing * sizeof *engine->prefetch_ring);
   power_on_parts(engine);
   *state = engine;
   return true;
@@ -3105,6 +3147,8 @@ void engine_free(void *state)
   /* First: its thread decodes into the cache freed below. */
   delete engine->prefetch;
   engine->prefetch = nullptr;
+  std::free(engine->prefetch_ring);
+  engine->prefetch_ring = nullptr;
   engine->wave_cache.guard = nullptr;
   for (unsigned i = 0; i < kMaxVoices; ++i)
     free_voice(engine->voices + i);
@@ -4626,6 +4670,8 @@ void engine_render_jv(void *state, float *stereo, size_t frames)
     return;
   if (engine->prefetch_parts)
     queue_prefetch(engine);
+  if (engine->prefetch_ring_count)
+    prefetch_from_ring(engine);
   if (!engine->resampling) {
     jv_render_native(engine, stereo, frames);
     return;
