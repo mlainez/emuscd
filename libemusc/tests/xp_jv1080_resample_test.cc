@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 #include "engines/xp/devices/jv1080_resample.h"
 
+#include "engines/xp/common/worker_pool.h"
+
 #include <cassert>
 #ifdef NDEBUG
 #error "this test is assertion-driven; NDEBUG compiles it away"
@@ -38,7 +40,8 @@ typedef void (*Source)(long long n, float *stereo);
    only as the plan asks for it. Checks on the way that the plan never
    runs the input ahead of the last output it covers. */
 std::vector<float> convert(struct JvResampler *rs, Source source,
-                           size_t frames, size_t chunk)
+                           size_t frames, size_t chunk,
+                           WorkerPool *pool = nullptr)
 {
   std::vector<float> out(frames * 2u, 0.0f);
   float input[kJvResampleBlock * 2];
@@ -65,7 +68,7 @@ std::vector<float> convert(struct JvResampler *rs, Source source,
       assert(rs->written > (long long)std::floor(last - 1e-6) +
              2 * kJvResampleHalf - 1);
     }
-    jv_resampler_pull(rs, out.data() + f * 2u, outputs);
+    jv_resampler_pull(rs, out.data() + f * 2u, outputs, pool);
     f += outputs;
   }
   return out;
@@ -134,6 +137,28 @@ void check_response(double rate)
   jv_resampler_free(&rs);
 }
 
+/* A pool only decides which thread computes an output frame: the bytes
+   are those of the calling thread alone, at every thread count and for
+   requests both under and over the size a pool is used from. */
+void check_pool(double rate)
+{
+  const size_t frames = 6000u;
+  struct JvResampler rs;
+  assert(jv_resampler_init(&rs, kInputRate, rate));
+  std::vector<float> serial = convert(&rs, noise_frame, frames, frames);
+  const unsigned threads[] = { 1u, 2u, 3u, 4u };
+  for (unsigned count : threads) {
+    WorkerPool pool(count);
+    const size_t chunks[] = { 40u, 65u, 512u };
+    for (size_t chunk : chunks) {
+      jv_resampler_reset(&rs);
+      assert(same_bytes(serial,
+                        convert(&rs, noise_frame, frames, chunk, &pool)));
+    }
+  }
+  jv_resampler_free(&rs);
+}
+
 /* A reset is the state at init. */
 void check_reset(double rate)
 {
@@ -152,6 +177,7 @@ int main()
   for (double rate : kRates) {
     check_chunking(rate);
     check_response(rate);
+    check_pool(rate);
     check_reset(rate);
   }
   struct JvResampler rs;

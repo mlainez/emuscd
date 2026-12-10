@@ -4593,7 +4593,8 @@ void engine_render_jv(void *state, float *stereo, size_t frames)
       jv_render_native(engine, native, input);
       jv_resampler_push(&engine->resampler, native, input);
     }
-    jv_resampler_pull(&engine->resampler, stereo + f * 2u, outputs);
+    jv_resampler_pull(&engine->resampler, stereo + f * 2u, outputs,
+                      engine->pool);
     f += outputs;
   }
 }

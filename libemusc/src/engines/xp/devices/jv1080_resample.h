@@ -23,6 +23,8 @@
 
 namespace EmuSC { namespace Xp {
 
+class WorkerPool;
+
 /* Taps each side of the kernel's centre, and the phase table's
    resolution. */
 constexpr int kJvResampleHalf = 32;
@@ -67,8 +69,11 @@ size_t jv_resampler_plan(const struct JvResampler *rs, size_t frames,
 void jv_resampler_push(struct JvResampler *rs, const float *stereo,
                         size_t frames);
 /* Adds the next `frames` outputs into interleaved `stereo`: no more than
-   jv_resampler_plan returned, with its input pushed. */
-void jv_resampler_pull(struct JvResampler *rs, float *stereo, size_t frames);
+   jv_resampler_plan returned, with its input pushed. Each output depends
+   only on the input held and its own position, so with a `pool` they are
+   computed across its threads, and are the same bytes at every count. */
+void jv_resampler_pull(struct JvResampler *rs, float *stereo, size_t frames,
+                        WorkerPool *pool = nullptr);
 
 }}  // namespace EmuSC::Xp
 

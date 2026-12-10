@@ -5,6 +5,8 @@
 
 #include "jv1080_resample.h"
 
+#include "../common/worker_pool.h"
+
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -200,17 +202,47 @@ inline void resample_frame(const struct JvResampler *rs, double position,
   out[1] = (float)r;
 }
 
+struct PullJob {
+  const struct JvResampler *rs;
+  const double *position;
+  float *out;
+  size_t frames;
+  unsigned parts;
+};
+
+void pull_part(void *context, unsigned index)
+{
+  const struct PullJob *job = (const struct PullJob *)context;
+  size_t first = job->frames * index / job->parts;
+  size_t last = job->frames * (index + 1u) / job->parts;
+  for (size_t k = first; k < last; ++k)
+    resample_frame(job->rs, job->position[k], job->out + k * 2u);
+}
+
+/* Below this many output frames a pull is not worth waking a thread for. */
+const size_t kPooledMinFrames = 64u;
+
 }  // namespace
 
-void jv_resampler_pull(struct JvResampler *rs, float *stereo, size_t frames)
+void jv_resampler_pull(struct JvResampler *rs, float *stereo, size_t frames,
+                        WorkerPool *pool)
 {
+  assert(frames <= (size_t)kJvResampleBlock);
+  double position[kJvResampleBlock];
+  float out[kJvResampleBlock * 2];
   for (size_t k = 0; k < frames; ++k) {
-    float out[2];
-    resample_frame(rs, rs->position, out);
+    position[k] = rs->position;
     rs->position += rs->ratio;
-    stereo[k * 2u] += out[0];
-    stereo[k * 2u + 1u] += out[1];
   }
+  struct PullJob job = { rs, position, out, frames, 1u };
+  if (pool && pool->threads() > 1u && frames >= kPooledMinFrames) {
+    job.parts = pool->threads();
+    pool->run(job.parts, pull_part, &job);
+  } else {
+    pull_part(&job, 0u);
+  }
+  for (size_t k = 0; k < frames * 2u; ++k)
+    stereo[k] += out[k];
 }
 
 }}  // namespace EmuSC::Xp
