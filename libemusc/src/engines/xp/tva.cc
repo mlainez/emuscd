@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: CC0-1.0 */
 #include "tva.h"
 
+#include "common/float_convert.h"
 #include "devices/sc88.h"
 
 #include <cstdio>
@@ -589,6 +590,128 @@ uint32_t tva_envelope_render_q17(const struct xp_rom *rom,
   if (value <= 0.0)
     return 0;
   return (uint32_t)(value + 0.5);
+#endif
+}
+
+#ifndef EMUSC_LEGACY_DSP_FAST
+namespace {
+
+/* What the block below asks of an exponential stage before it trusts its
+   own recurrence, and how far that recurrence can then stand from
+   stage_point's value.
+
+   stage_point evaluates `start + (1 - exp(-q)) * (target - start)` at
+   `q = rate * (stage_periods + fraction)`. The recurrence carries the gap
+   `(start - target) * exp(-q)` from one sample to the next by one multiply
+   with `exp(-rate * step)`. The two are the same real number; they differ
+   only by rounding, and by how far the fractions the caller hands in stand
+   from an exact arithmetic progression:
+
+   - at most XP_ENGINE_SEGMENT_FRAMES-odd multiplies, each within half an
+     ulp, on a ratio within an ulp or so of exact: under 1e-12 of the gap,
+     which kTvaBlockMaxGap holds to 2^20 - 1e-6;
+   - a fraction off the progression by less than kTvaBlockMaxDrift moves
+     `q` by that times the rate, which kTvaBlockMaxRate holds to 64 (the
+     most tva_curve_decode produces is 4095/64), and the value by that
+     times the gap: 2^20 * 64 * 1e-12 = 6.8e-5.
+
+   So the recurrence is within 7e-5 of what stage_point rounds, and where
+   it stands kTvaBlockMargin or more from a rounding boundary the two
+   round to the same integer. Everywhere else the sample is stage_point's
+   own. */
+constexpr double kTvaBlockMargin = 1e-4;
+constexpr double kTvaBlockMaxDrift = 1e-12;
+constexpr double kTvaBlockMaxRate = 64.0;
+constexpr double kTvaBlockMaxGap = 1048576.0;
+/* The recurrence's value is converted through an int32_t. */
+constexpr double kTvaBlockMaxTarget = 1073741824.0;
+
+void render_block(const struct xp_rom *rom, struct xp_tva_envelope *envelope,
+                  const double *periodFractions, double fractionStep,
+                  size_t count, uint32_t *out, double margin)
+{
+  if (!envelope || !periodFractions || !out || !count)
+    return;
+  if (!envelope->active || envelope->stage >= 4 ||
+      envelope->start_q17 == envelope->targets_q17[envelope->stage]) {
+    /* A stage that starts on its target stays there: stage_point adds a
+       progress times an exact zero to the start. */
+    const uint32_t held = !envelope->active || envelope->stage >= 4
+      ? envelope->current_q17 : envelope->start_q17;
+    for (size_t i = 0; i < count; ++i)
+      out[i] = held;
+    return;
+  }
+  const struct xp_tva_curve *curve = envelope->curves + envelope->stage;
+  const double start = (double)envelope->start_q17;
+  const double target = (double)envelope->targets_q17[envelope->stage];
+  const double gap = start - target;
+  const double first = periodFractions[0];
+  if (curve->linear || !(curve->rate > 0.0) ||
+      curve->rate > kTvaBlockMaxRate || !(fractionStep > 0.0) ||
+      !(envelope->stage_periods >= 0.0) || !(first >= 0.0) ||
+      gap > kTvaBlockMaxGap || gap < -kTvaBlockMaxGap ||
+      target > kTvaBlockMaxTarget) {
+    for (size_t i = 0; i < count; ++i)
+      out[i] = tva_envelope_linear_q17(rom, envelope, periodFractions[i]);
+    return;
+  }
+  const double q = curve->rate * (envelope->stage_periods + first);
+  double residual = q >= 40.0 ? 0.0 : gap * std::exp(-q);
+  const double ratio = std::exp(-curve->rate * fractionStep);
+  out[0] = tva_envelope_linear_q17(rom, envelope, first);
+  for (size_t i = 1; i < count; ++i) {
+    residual *= ratio;
+    const double fraction = periodFractions[i];
+    const double drift = fraction - (first + (double)i * fractionStep);
+    const double biased = target + residual + 0.5;
+    if (biased >= 0.5 && fraction <= 1.0 && drift < kTvaBlockMaxDrift &&
+        drift > -kTvaBlockMaxDrift) {
+      const int32_t whole = xp_truncate_to_int32(biased);
+      const double beyond = biased - (double)whole;
+      if (beyond >= margin && beyond <= 1.0 - margin) {
+        out[i] = (uint32_t)whole;
+        continue;
+      }
+    }
+    out[i] = tva_envelope_linear_q17(rom, envelope, fraction);
+  }
+}
+
+}  // namespace
+#endif
+
+void tva_envelope_render_block_q17(const struct xp_rom *rom,
+                                    struct xp_tva_envelope *envelope,
+                                    const double *periodFractions,
+                                    double fractionStep, size_t count,
+                                    uint32_t *out)
+{
+#ifdef EMUSC_LEGACY_DSP_FAST
+  if (!envelope || !periodFractions || !out)
+    return;
+  for (size_t i = 0; i < count; ++i)
+    out[i] = tva_envelope_render_q17(rom, envelope, periodFractions[i],
+                                     fractionStep);
+#else
+  render_block(rom, envelope, periodFractions, fractionStep, count, out,
+               kTvaBlockMargin);
+#endif
+}
+
+void tva_envelope_render_block_margin_q17(const struct xp_rom *rom,
+                                           struct xp_tva_envelope *envelope,
+                                           const double *periodFractions,
+                                           double fractionStep, size_t count,
+                                           uint32_t *out, double margin)
+{
+#ifdef EMUSC_LEGACY_DSP_FAST
+  (void)margin;
+  tva_envelope_render_block_q17(rom, envelope, periodFractions, fractionStep,
+                                count, out);
+#else
+  render_block(rom, envelope, periodFractions, fractionStep, count, out,
+               margin);
 #endif
 }
 

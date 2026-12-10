@@ -356,6 +356,7 @@ if(BUILD_TESTING)
   # reports skipped rather than passing while checking only the layout.
   # The path is read from SC88_CONTROL_ROM by the test itself, at run time.
   set_property(TEST xp_tva_test PROPERTY SKIP_RETURN_CODE 77)
+  xp_test(xp_tva_block_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/tva.cc engines/xp/rom.cc)
   # The four that build a voice share one source list, so a new module is
   # wired in once instead of four times.
   xp_test(xp_rom_test ${XP_VOICE_SOURCES})
