@@ -1208,13 +1208,32 @@ void TVA::_slew_function_dynvol(uint16_t mode)
     SlewCalc::set_level_direct(_dynLevelEC, (uint16_t) (_dynLevel >> 1));
     float g = _dynLevelEC / 16384.0f;
     _slewDynGain.fill(g);
+    _dynBlock.valid = false;
     return;
   }
 
-  int volmul[256];
-  _tvDyn.tick_block(mode, _dynLevelEC, 0, volmul, 256);
-  for (int i = 0; i < 256; i++)
-    _slewDynGain[i] = volmul[i] / 16384.0f;
+  // A block is a function of the mode, the level it starts from and the
+  // counter bits the mode's speed reads. When all three are those of the block
+  // _slewDynGain still holds, the gains are already there and only the level
+  // and the counter move on.
+  const uint32_t counter = _tvDyn.tv & SlewCalc::counter_mask(mode);
+  if (_dynBlock.valid && _dynBlock.mode == mode &&
+      _dynBlock.startLevel == _dynLevelEC && _dynBlock.counter == counter) {
+    _dynLevelEC = _dynBlock.endLevel;
+    _tvDyn.tv = (_tvDyn.tv - 256) & 0x3fff;
+  } else {
+    _dynBlock.mode = mode;
+    _dynBlock.startLevel = _dynLevelEC;
+    _dynBlock.counter = counter;
+
+    int volmul[256];
+    _tvDyn.tick_block(mode, _dynLevelEC, 0, volmul, 256);
+    for (int i = 0; i < 256; i++)
+      _slewDynGain[i] = volmul[i] / 16384.0f;
+
+    _dynBlock.endLevel = _dynLevelEC;
+    _dynBlock.valid = true;
+  }
 
   _dynLevel = _dynLevelEC << 1;
 }
