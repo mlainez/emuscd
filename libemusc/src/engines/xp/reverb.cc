@@ -5,6 +5,7 @@
 #include "devices/sc88.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -45,36 +46,6 @@ double xp(uint16_t raw)
 unsigned scaleAddr(unsigned addr, double scale)
 {
   return (unsigned)((double)addr * scale + 0.5);
-}
-
-float eramRead(const struct xp_reverb *rv, unsigned a)
-{
-  unsigned i = rv->eram_pos + a;
-  if (i >= rv->eram_len)
-    i -= rv->eram_len;
-  return rv->eram[i];
-}
-
-void eramWrite(struct xp_reverb *rv, unsigned a, float v)
-{
-  unsigned i = rv->eram_pos + a;
-  if (i >= rv->eram_len)
-    i -= rv->eram_len;
-  rv->eram[i] = v;
-}
-
-/* One buffer as the program runs it: the far end is already read, and the
- * section is an allpass where the character enables its pair and a plain
- * delay where it does not. */
-float section(struct xp_reverb *rv, unsigned b, float x, float delayed)
-{
-  if (rv->character.allpass[b]) {
-    float v = x + rv->allpass_g * delayed;
-    eramWrite(rv, rv->head[b], v);
-    return delayed - rv->allpass_g * v;
-  }
-  eramWrite(rv, rv->head[b], x);
-  return delayed;
 }
 
 }  // namespace
@@ -463,73 +434,157 @@ void reverb_process(struct xp_reverb *rv, const float *send, float *stereo,
 {
   if (!rv || !rv->active || !send || !stereo || !rv->eram)
     return;
-  for (size_t k = 0; k < frames; ++k) {
-    float x = send[k];
-    float wetL = 0.0f, wetR = 0.0f;
-    float tail[2], r[XP_REVERB_BUFFERS];
-    if (rv->pre_delay_buf && rv->pre_delay_taps) {
-      size_t read = (rv->pre_delay_pos + rv->pre_delay_len -
-                     rv->pre_delay_taps) % rv->pre_delay_len;
-      rv->pre_delay_buf[rv->pre_delay_pos] = x;
-      x = rv->pre_delay_buf[read];
-      if (++rv->pre_delay_pos >= rv->pre_delay_len)
-        rv->pre_delay_pos = 0;
+
+  /* Everything the frame loop reads is copied out first. The delay memory
+     is written through a float pointer, which the compiler has to assume
+     may point at any float in `*rv`, so reading the coefficients and the
+     filter state through `rv` would reload each of them after every
+     write. */
+  float *const eram = rv->eram;
+  const unsigned eramLen = rv->eram_len;
+  const float allpassG = rv->allpass_g;
+  const float preIn = rv->pre_in, preFb = rv->pre_fb;
+  const float decay[2] = { rv->decay[0], rv->decay[1] };
+  const float damp[2] = { rv->damp[0], rv->damp[1] };
+  const float dampIn[2] = { 1.0f - rv->damp[0], 1.0f - rv->damp[1] };
+  const float wetGainLeft = rv->wet_gain_left;
+  const float wetGainRight = rv->wet_gain_right;
+  float tapGain[XP_REVERB_TAPS];
+  bool allpass[XP_REVERB_BUFFERS];
+  for (unsigned i = 0; i < XP_REVERB_TAPS; ++i)
+    tapGain[i] = rv->tap_gain[i];
+  for (unsigned i = 0; i < XP_REVERB_BUFFERS; ++i)
+    allpass[i] = rv->character.allpass[i];
+  float preState = rv->pre_state;
+  float dampState[2] = { rv->damp_state[0], rv->damp_state[1] };
+  float tankReturn = rv->tank_return;
+  float *const preDelay = rv->pre_delay_taps ? rv->pre_delay_buf : nullptr;
+  const size_t preDelayLen = rv->pre_delay_len;
+  const size_t preDelayTaps = rv->pre_delay_taps;
+  size_t preDelayPos = rv->pre_delay_pos;
+  unsigned pos = rv->eram_pos;
+
+  size_t done = 0;
+  while (done < frames) {
+    /* The delay memory's base pointer steps back one sample per sample and
+       address A is read at base + A, wrapped. Each address wraps once per
+       turn of the memory, so the frames are taken in runs across which no
+       address does: within a run every access is the run's own base plus a
+       fixed offset, A or A - eramLen, and the loop below has no wrap in
+       it. A run ends where the base pointer or the first address reaches
+       the end of the memory. */
+    ptrdiff_t farAt[XP_REVERB_BUFFERS], headAt[XP_REVERB_BUFFERS];
+    ptrdiff_t tapAt[XP_REVERB_TAPS];
+    size_t run = (size_t)pos + 1u;
+    const auto place = [&](unsigned address) -> ptrdiff_t {
+      if (pos + address < eramLen)
+        return (ptrdiff_t)address;
+      const size_t left = (size_t)(pos + address - eramLen) + 1u;
+      if (left < run)
+        run = left;
+      return (ptrdiff_t)address - (ptrdiff_t)eramLen;
+    };
+    for (unsigned i = 0; i < XP_REVERB_BUFFERS; ++i) {
+      farAt[i] = place(rv->far[i]);
+      headAt[i] = place(rv->head[i]);
     }
-    /* the pre-LPF one-pole, on the way in */
-    rv->pre_state = rv->pre_in * x + rv->pre_fb * rv->pre_state;
-    x = rv->pre_state;
-    /* The instructions run in PRAM index order, and every far end is read
-       before the writes of its own group, so read them all first. */
-    for (unsigned i = 0; i < XP_REVERB_BUFFERS; ++i)
-      r[i] = eramRead(rv, rv->far[i]);
-    /* instructions 41..57: the four series allpasses of the input diffuser */
-    for (unsigned i = 0; i < 4; ++i)
-      x = section(rv, i, x, r[i]);
-    /* Instruction 55 reads half 1's last delay before half 1's own writes,
-       and instruction 73 reads half 2's last delay before half 2's - the
-       two feedback returns. WHICH ACCUMULATOR EACH RETURN REACHES IS NOT
-       RECOVERED (`M-173`): the ROM fixes the graph and the order, not the
-       routing of the multiplies. This is the figure-of-eight the two-half
-       shape is named for - half 1 takes the input and half 2's return,
-       half 2 takes half 1's. Half 2's return is read after half 1's writes
-       in program order, so it arrives one sample later, which is what a
-       pipelined read-before-write does with it. */
-    tail[0] = r[7];
-    tail[1] = r[11];
-    for (unsigned i = 0; i < 2; ++i) {
-      float back = i == 0 ? rv->tank_return : tail[0];
-      unsigned b = XP_REVERB_HALF_BUFFERS * (i + 1u);
-      back *= rv->decay[i];
-      /* the half's own damping one-pole, normalised to unity at DC */
-      rv->damp_state[i] = back * (1.0f - rv->damp[i]) +
-        rv->damp_state[i] * rv->damp[i];
-      back = rv->damp_state[i];
-      if (i == 0)
-        back += x;
-      float y = section(rv, b, back, r[b]);          /* allpass */
-      y = section(rv, b + 1u, y, r[b + 1u]);          /* delay */
-      y = section(rv, b + 2u, y, r[b + 2u]);          /* allpass */
-      (void)section(rv, b + 3u, y, r[b + 3u]);        /* delay */
+    for (unsigned i = 0; i < XP_REVERB_TAPS; ++i)
+      tapAt[i] = place(rv->tap[i]);
+    if (run > frames - done)
+      run = frames - done;
+
+    /* One buffer as the program runs it: the far end is already read, and
+       the section is an allpass where the character enables its pair and
+       a plain delay where it does not. */
+    const auto section = [&](float *base, unsigned b, float x,
+                             float delayed) -> float {
+      if (allpass[b]) {
+        float v = x + allpassG * delayed;
+        base[headAt[b]] = v;
+        return delayed - allpassG * v;
+      }
+      base[headAt[b]] = x;
+      return delayed;
+    };
+
+    float *base = eram + pos;
+    for (size_t k = done; k < done + run; ++k, --base) {
+      float x = send[k];
+      float wetL = 0.0f, wetR = 0.0f;
+      float tail[2], r[XP_REVERB_BUFFERS];
+      if (preDelay) {
+        const size_t read = preDelayPos >= preDelayTaps
+          ? preDelayPos - preDelayTaps
+          : preDelayPos + preDelayLen - preDelayTaps;
+        preDelay[preDelayPos] = x;
+        x = preDelay[read];
+        if (++preDelayPos >= preDelayLen)
+          preDelayPos = 0;
+      }
+      /* the pre-LPF one-pole, on the way in */
+      preState = preIn * x + preFb * preState;
+      x = preState;
+      /* The instructions run in PRAM index order, and every far end is
+         read before the writes of its own group, so read them all first. */
+      for (unsigned i = 0; i < XP_REVERB_BUFFERS; ++i)
+        r[i] = base[farAt[i]];
+      /* instructions 41..57: the four series allpasses of the input
+         diffuser */
+      for (unsigned i = 0; i < 4; ++i)
+        x = section(base, i, x, r[i]);
+      /* Instruction 55 reads half 1's last delay before half 1's own
+         writes, and instruction 73 reads half 2's last delay before half
+         2's - the two feedback returns. WHICH ACCUMULATOR EACH RETURN
+         REACHES IS NOT RECOVERED (`M-173`): the ROM fixes the graph and
+         the order, not the routing of the multiplies. This is the
+         figure-of-eight the two-half shape is named for - half 1 takes the
+         input and half 2's return, half 2 takes half 1's. Half 2's return
+         is read after half 1's writes in program order, so it arrives one
+         sample later, which is what a pipelined read-before-write does
+         with it. */
+      tail[0] = r[7];
+      tail[1] = r[11];
+      for (unsigned i = 0; i < 2; ++i) {
+        float back = i == 0 ? tankReturn : tail[0];
+        unsigned b = XP_REVERB_HALF_BUFFERS * (i + 1u);
+        back *= decay[i];
+        /* the half's own damping one-pole, normalised to unity at DC */
+        dampState[i] = back * dampIn[i] + dampState[i] * damp[i];
+        back = dampState[i];
+        if (i == 0)
+          back += x;
+        float y = section(base, b, back, r[b]);          /* allpass */
+        y = section(base, b + 1u, y, r[b + 1u]);          /* delay */
+        y = section(base, b + 2u, y, r[b + 2u]);          /* allpass */
+        (void)section(base, b + 3u, y, r[b + 3u]);        /* delay */
+      }
+      tankReturn = tail[1];
+      /* Instructions 89..103: the eight output taps, read after the
+         writes, at the addresses the character carries and with the gains
+         the program's own coefficient RAM carries. Four to a side is the
+         only split the program order offers - the record interleaves the
+         taps in two groups of four, one from each pair of slots - and like
+         the returns above it is routing, which is not recovered. */
+      for (unsigned i = 0; i < XP_REVERB_TAPS; ++i) {
+        float v = tapGain[i] * base[tapAt[i]];
+        if (i < XP_REVERB_TAPS / 2u)
+          wetL += v;
+        else
+          wetR += v;
+      }
+      stereo[k * 2] += wetL * wetGainLeft;
+      stereo[k * 2 + 1] += wetR * wetGainRight;
     }
-    rv->tank_return = tail[1];
-    /* Instructions 89..103: the eight output taps, read after the writes,
-       at the addresses the character carries and with the gains the
-       program's own coefficient RAM carries. Four to a side is the only
-       split the program order offers - the record interleaves the taps in
-       two groups of four, one from each pair of slots - and like the
-       returns above it is routing, which is not recovered. */
-    for (unsigned i = 0; i < XP_REVERB_TAPS; ++i) {
-      float v = rv->tap_gain[i] * eramRead(rv, rv->tap[i]);
-      if (i < XP_REVERB_TAPS / 2u)
-        wetL += v;
-      else
-        wetR += v;
-    }
-    stereo[k * 2] += wetL * rv->wet_gain_left;
-    stereo[k * 2 + 1] += wetR * rv->wet_gain_right;
-    /* the delay memory's base pointer steps back one sample per sample */
-    rv->eram_pos = rv->eram_pos ? rv->eram_pos - 1u : rv->eram_len - 1u;
+    done += run;
+    pos = run > pos ? eramLen - 1u : pos - (unsigned)run;
   }
+
+  rv->eram_pos = pos;
+  rv->pre_delay_pos = preDelayPos;
+  rv->pre_state = preState;
+  rv->damp_state[0] = dampState[0];
+  rv->damp_state[1] = dampState[1];
+  rv->tank_return = tankReturn;
 }
 
 }}  // namespace EmuSC::Xp
