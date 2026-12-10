@@ -545,6 +545,13 @@ emuscd --midi-in "Your Keyboard"     # ...or have emuscd connect it at startup
 aplaymidi -p 'emuscd' song.mid       # Play a MIDI file
 ```
 
+On a slow host, `--rate 32000` is the cheapest setting where the sound card
+accepts it: rendering takes about 30% less CPU time than at 48 kHz on the
+SC-88, 14% less on the JV-1080 and 7-10% less on the SC-55, SC-55mkII and
+JV-880. If the card does not accept 32 kHz, ALSA's plug layer converts the
+rate itself, usually with a plainer resampler than the emulator's own, so keep
+the default there.
+
 For detailed configuration and advanced options, see the
 [Linux section](emuscd/README.md#linux-emuscd) of `emuscd/README.md`.
 
