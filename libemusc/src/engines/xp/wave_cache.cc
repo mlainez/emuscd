@@ -128,9 +128,32 @@ void unchain(struct xp_wave_cache *cache, struct xp_wave_cache_entry *entry)
   entry->key_next = entry->pcm_next = 0;
 }
 
+/* Buffers the cache has let go of, freed once its lock is released: a
+   free can be a system call, and the lock is the one a render thread
+   waits on. */
+struct Discard {
+  enum { kHeld = 32 };
+  int32_t *held[kHeld];
+  unsigned count = 0;
+
+  /* A buffer past what this holds is freed at once. */
+  void add(int32_t *pcm)
+  {
+    if (count < (unsigned)kHeld)
+      held[count++] = pcm;
+    else
+      std::free(pcm);
+  }
+  ~Discard()
+  {
+    for (unsigned i = 0; i < count; ++i)
+      std::free(held[i]);
+  }
+};
+
 /* Lets unreferenced entries go, least recently used first, until the
    cache is within its byte budget or nothing unreferenced is left. */
-void trimToBudget(struct xp_wave_cache *cache)
+void trimToBudget(struct xp_wave_cache *cache, struct Discard *discard)
 {
   while (cache->bytes > XP_WAVE_CACHE_BYTES) {
     struct xp_wave_cache_entry *oldest = nullptr;
@@ -144,7 +167,7 @@ void trimToBudget(struct xp_wave_cache *cache)
       return;
     cache->bytes -= oldest->count * sizeof *oldest->pcm;
     unchain(cache, oldest);
-    std::free(oldest->pcm);
+    discard->add(oldest->pcm);
     std::memset(oldest, 0, sizeof *oldest);
   }
 }
@@ -173,13 +196,14 @@ struct xp_wave_cache_entry *chooseVictim(struct xp_wave_cache *cache)
 /* Gives `victim` to a fresh decode holding `refs` references. */
 void install(struct xp_wave_cache *cache, struct xp_wave_cache_entry *victim,
              int32_t *fresh, const uint8_t *bank, uint32_t base,
-             uint32_t last, size_t count, unsigned refs)
+             uint32_t last, size_t count, unsigned refs,
+             struct Discard *discard)
 {
   assert(victim->refs == 0);
   if (victim->pcm) {
     cache->bytes -= victim->count * sizeof *victim->pcm;
     unchain(cache, victim);
-    std::free(victim->pcm);
+    discard->add(victim->pcm);
   }
   cache->bytes += count * sizeof *fresh;
   victim->pcm = fresh;
@@ -190,7 +214,7 @@ void install(struct xp_wave_cache *cache, struct xp_wave_cache_entry *victim,
   victim->refs = refs;
   victim->last_use = ++cache->clock;
   chain(cache, victim);
-  trimToBudget(cache);
+  trimToBudget(cache, discard);
 }
 
 }  // namespace
@@ -214,6 +238,7 @@ bool wave_cache_acquire(struct xp_wave_cache *cache,
     return *pcm != nullptr;
   }
 
+  struct Discard discard;
   Guard guard(cache);
   const uint32_t first = desc->address_a & ~UINT32_C(0x0f);
   struct xp_wave_cache_entry *entry =
@@ -239,7 +264,7 @@ bool wave_cache_acquire(struct xp_wave_cache *cache,
   struct xp_wave_cache_entry *victim = chooseVictim(cache);
   if (victim)
     install(cache, victim, fresh, bank, decodedBase, desc->address_c,
-            decodedCount, 1u);
+            decodedCount, 1u, &discard);
   *pcm = fresh;
   *base = decodedBase;
   *count = decodedCount;
@@ -265,17 +290,18 @@ bool wave_cache_prefetch(struct xp_wave_cache *cache,
                              &decodedCount);
   if (!fresh)
     return false;
+  struct Discard discard;
   Guard guard(cache);
   /* A note may have asked for it while it was decoding. */
   struct xp_wave_cache_entry *victim =
     findEntry(cache, bank, first, desc->address_c)
       ? nullptr : chooseVictim(cache);
   if (!victim) {
-    std::free(fresh);
+    discard.add(fresh);
     return false;
   }
   install(cache, victim, fresh, bank, decodedBase, desc->address_c,
-          decodedCount, 0u);
+          decodedCount, 0u, &discard);
   return true;
 }
 
@@ -283,19 +309,20 @@ void wave_cache_release(struct xp_wave_cache *cache, const int32_t *pcm)
 {
   if (!pcm)
     return;
+  struct Discard discard;
   Guard guard(cache);
   struct xp_wave_cache_entry *entry =
     cache ? findBuffer(cache, pcm) : nullptr;
   if (!entry) {
     /* A private decode: no entry holds it. */
-    std::free(const_cast<int32_t *>(pcm));
+    discard.add(const_cast<int32_t *>(pcm));
     return;
   }
   assert(entry->refs > 0);
   if (entry->refs > 0)
     --entry->refs;
   if (entry->refs == 0)
-    trimToBudget(cache);
+    trimToBudget(cache, &discard);
 }
 
 void wave_cache_clear(struct xp_wave_cache *cache)
