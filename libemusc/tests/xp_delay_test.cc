@@ -60,6 +60,63 @@ int main()
   assert(delay_set_params(&rom, &dl, p));
   assert(dl.feedback > 0.95f && dl.feedback < 1.0f);
 
+  /* A tap on a whole sample is that sample, bit for bit and sign for sign
+     the sum the interpolation would have formed. The reference below forms
+     that sum for every tap; the input is short dyadic fractions with zeros
+     of both signs among them and the loop is open, so every product in
+     either version is exact and the comparison does not depend on how a
+     compiler fuses them. */
+  {
+    enum { N = 9000 };
+    static float in[N], got[N * 2], gotSend[N], want[N * 2], wantSend[N];
+    static float line[N];
+    static const unsigned back[3] = { 3200, 3200, 6400 };
+    float preState = 0.0f;
+    unsigned seed = 7u, k, t;
+    p[8] = 64;
+    p[9] = 64;
+    assert(delay_set_params(&rom, &dl, p));
+    assert(dl.feedback == 0.0f && dl.pre_fb == 0.0f && dl.pre_in == 1.0f);
+    assert(dl.centre_tap.frac == 0.0 && dl.left_tap.frac == 0.0 &&
+           dl.right_tap.frac == 0.0);
+    delay_reset(&dl);
+    for (k = 0; k < N; ++k) {
+      seed = seed * 1664525u + 1013904223u;
+      unsigned pick = (seed >> 9) & 7u;
+      in[k] = pick == 0 ? 0.0f : pick == 1 ? -0.0f
+        : (float)((int)((seed >> 12) & 1023u) - 511) / 512.0f;
+    }
+    /* The mix the delay adds into starts at -0, the one value an added
+       zero's sign shows through. */
+    for (k = 0; k < N; ++k)
+      got[k * 2] = got[k * 2 + 1] = gotSend[k] = -0.0f;
+    delay_process(&dl, in, got, gotSend, N);
+    for (k = 0; k < N; ++k) {
+      float tap[3];
+      for (t = 0; t < 3; ++t) {
+        /* the sample `back` frames ago and the one after it, weighted one
+           and zero; before the line has filled, its cleared memory */
+        float b0 = k >= back[t] ? line[k - back[t]] : 0.0f;
+        float b1 = k + 1 >= back[t] && k + 1 - back[t] < k
+          ? line[k + 1 - back[t]] : 0.0f;
+        tap[t] = (float)(1.0 * b0 + 0.0 * b1);
+      }
+      preState = dl.pre_in * in[k] + dl.pre_fb * preState;
+      line[k] = preState + dl.feedback * tap[0];
+      float outL = dl.overall * (dl.centre_level * tap[0] +
+                                 dl.left_level * tap[1]);
+      float outR = dl.overall * (dl.centre_level * tap[0] +
+                                 dl.right_level * tap[2]);
+      want[k * 2] = -0.0f + outL;
+      want[k * 2 + 1] = -0.0f + outR;
+      wantSend[k] = -0.0f + 0.5f * 0.5f * (outL + outR);
+    }
+    assert(memcmp(got, want, sizeof got) == 0);
+    assert(memcmp(gotSend, wantSend, sizeof gotSend) == 0);
+    /* and the taps did read something */
+    assert(got[(3200 + 2) * 2] != 0.0f || got[(3200 + 3) * 2] != 0.0f);
+  }
+
   /* index zero is outside the public centre-time range and is refused
      rather than treated as a time */
   p[1] = 0;

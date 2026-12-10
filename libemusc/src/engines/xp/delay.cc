@@ -65,8 +65,15 @@ float tap(const struct xp_delay *dl, const struct xp_delay_tap *t)
 {
   size_t i0 = dl->pos >= t->offset ? dl->pos - t->offset
                                    : dl->pos + dl->len - t->offset;
-  size_t i1 = i0 + 1u >= dl->len ? 0u : i0 + 1u;
   double frac = t->frac;
+  /* A tap that sits on a whole sample - every tap at the chip's own rate -
+     weighs that sample by one and its neighbour by zero, and what a finite
+     neighbour times zero adds to a nonzero sample is nothing. Only a zero
+     sample goes through the sum, where the neighbour's sign can still
+     decide the sign of the result. */
+  if (frac == 0.0 && dl->buf[i0] != 0.0f)
+    return dl->buf[i0];
+  size_t i1 = i0 + 1u >= dl->len ? 0u : i0 + 1u;
   return (float)((1.0 - frac) * dl->buf[i0] + frac * dl->buf[i1]);
 }
 
