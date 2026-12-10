@@ -50,11 +50,16 @@ bool jv_resampler_init(struct JvResampler *rs, double inputRate,
     return false;
   std::memset(rs, 0, sizeof *rs);
   const int taps = 2 * kJvResampleHalf;
-  rs->table = (float *)std::malloc((size_t)(kJvResamplePhases + 1) *
-                                   (size_t)taps * sizeof *rs->table);
-  rs->history = (float *)std::malloc((size_t)kHistoryFrames * 2u *
-                                     sizeof *rs->history);
-  if (!rs->table || !rs->history) {
+  /* The kernel at each phase, and at one past the last, as the floats the
+     interpolation between two phases is defined on. */
+  float *kernel = (float *)std::malloc((size_t)(kJvResamplePhases + 1) *
+                                       (size_t)taps * sizeof *kernel);
+  rs->table = (double *)std::malloc((size_t)kJvResamplePhases *
+                                    (size_t)taps * 2u * sizeof *rs->table);
+  rs->history = (double *)std::malloc((size_t)kHistoryFrames * 2u *
+                                      sizeof *rs->history);
+  if (!kernel || !rs->table || !rs->history) {
+    std::free(kernel);
     jv_resampler_free(rs);
     return false;
   }
@@ -65,7 +70,7 @@ bool jv_resampler_init(struct JvResampler *rs, double inputRate,
   const double i0beta = bessel_i0(kBeta);
   for (int p = 0; p <= kJvResamplePhases; ++p) {
     double frac = (double)p / (double)kJvResamplePhases;
-    float *row = rs->table + (size_t)p * (size_t)taps;
+    float *row = kernel + (size_t)p * (size_t)taps;
     double sum = 0.0;
     double h[2 * kJvResampleHalf];
     for (int j = 0; j < taps; ++j) {
@@ -81,6 +86,16 @@ bool jv_resampler_init(struct JvResampler *rs, double inputRate,
     for (int j = 0; j < taps; ++j)
       row[j] = (float)(h[j] / sum);
   }
+  for (int p = 0; p < kJvResamplePhases; ++p) {
+    const float *a = kernel + (size_t)p * (size_t)taps;
+    const float *b = a + taps;
+    double *row = rs->table + (size_t)p * (size_t)taps * 2u;
+    for (int j = 0; j < taps; ++j) {
+      row[2 * j] = (double)a[j];
+      row[2 * j + 1] = (double)b[j] - (double)a[j];
+    }
+  }
+  std::free(kernel);
   jv_resampler_reset(rs);
   return true;
 }
@@ -149,8 +164,9 @@ void jv_resampler_push(struct JvResampler *rs, const float *stereo,
                  rs->held * 2u * sizeof *rs->history);
   }
   assert(rs->held + frames <= (size_t)kHistoryFrames);
-  std::memcpy(rs->history + rs->held * 2u, stereo,
-              frames * 2u * sizeof *rs->history);
+  double *at = rs->history + rs->held * 2u;
+  for (size_t k = 0; k < frames * 2u; ++k)
+    at[k] = (double)stereo[k];
   rs->held += frames;
   rs->written += (long long)frames;
 }
@@ -170,14 +186,13 @@ inline void resample_frame(const struct JvResampler *rs, double position,
   if (p >= kJvResamplePhases)
     p = kJvResamplePhases - 1;
   double t = u - (double)p;
-  const float *a = rs->table + (size_t)p * (size_t)taps;
-  const float *b = a + taps;
+  const double *row = rs->table + (size_t)p * (size_t)taps * 2u;
   /* Push number of the first tap: input sample i0 - half + 1, which is
      push i0 + 1. */
-  const float *x = rs->history + (size_t)(i0 + 1 - rs->base) * 2u;
+  const double *x = rs->history + (size_t)(i0 + 1 - rs->base) * 2u;
   double l = 0.0, r = 0.0;
   for (int j = 0; j < taps; ++j) {
-    double w = (double)a[j] + t * ((double)b[j] - (double)a[j]);
+    double w = row[2 * j] + t * row[2 * j + 1];
     l += w * x[2 * j];
     r += w * x[2 * j + 1];
   }

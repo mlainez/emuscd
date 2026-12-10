@@ -37,14 +37,16 @@ struct JvResampler {
   long long written;     /* input samples pushed, the primed zeros included */
   /* The input an output can still reach, oldest first, as interleaved
      stereo: history[0] and history[1] are push number `base`, and `held`
-     frames follow it, so base + held is `written`. */
-  float *history;
+     frames follow it, so base + held is `written`. Kept as doubles, which
+     hold every float exactly, because the kernel sums in double. */
+  double *history;
   long long base;
   size_t held;
-  /* (phases + 1) rows of 2 * half taps: row p is the kernel at fraction
-     p / phases, tap j weighting the input j - half + 1 places after the
-     sample at or before the output position. */
-  float *table;
+  /* One row of 2 * half pairs per phase: pair j of row p is tap j of the
+     kernel at fraction p / phases and what the next phase's tap adds to
+     it, tap j weighting the input j - half + 1 places after the sample at
+     or before the output position. */
+  double *table;
 };
 
 /* False on an allocation failure. inputRate and outputRate are in hertz. */
