@@ -36,6 +36,23 @@ double xp(uint16_t raw)
   return (double)value * (double)(1u << kXpCoefficientShift[raw >> 14]) / 8192.0;
 }
 
+/* The whole part of a position in the line: never negative, far below
+   2^31. Where doubles are x87's, the conversion C spells as a cast
+   switches the FPU's rounding mode to truncate and back, twice a frame
+   here. Rounding to nearest in the mode the FPU is already in, then
+   stepping down when that landed above the value, is the same integer. */
+size_t wholePart(double position)
+{
+#if defined(__i386__) && !defined(__SSE2__)
+  long whole = std::lrint(position);
+  if ((double)whole > position)
+    --whole;
+  return (size_t)whole;
+#else
+  return (size_t)position;
+#endif
+}
+
 float tap(const struct xp_chorus *ch, double back)
 {
   if (back < 1.0)
@@ -45,7 +62,7 @@ float tap(const struct xp_chorus *ch, double back)
   double read = (double)ch->pos - back;
   while (read < 0.0)
     read += (double)ch->len;
-  size_t i0 = (size_t)read;
+  size_t i0 = wholePart(read);
   double frac = read - (double)i0;
   size_t i1 = i0 + 1u >= ch->len ? 0u : i0 + 1u;
   return (float)((1.0 - frac) * ch->buf[i0] + frac * ch->buf[i1]);
