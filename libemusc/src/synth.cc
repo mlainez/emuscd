@@ -1019,9 +1019,39 @@ int Synth::get_next_frame(float &lOut, float &rOut)
 
 int Synth::get_next_frames(float *out, size_t frames)
 {
-  if (!_xpDevice || _sampleRate == 0) {
-    for (size_t f = 0; f < frames; f++)
-      get_next_frame(out[f * 2], out[f * 2 + 1]);
+  if (_sampleRate == 0) {
+    std::fill(out, out + frames * 2, 0.0f);
+    return 0;
+  }
+
+  if (!_xpDevice) {
+    size_t done = 0;
+    while (done < frames) {
+      // get_next_frame() renders the next control period when the last one
+      // is used up; what is left of a period is then copied in one run.
+      const int left = _hostSampleBufWIndex - _hostSampleBufRIndex;
+      if (left <= 0) {
+        get_next_frame(out[done * 2], out[done * 2 + 1]);
+        done++;
+        continue;
+      }
+      const size_t run = std::min(frames - done, (size_t) left);
+      const float *l = _hostSampleBufL.data() + _hostSampleBufRIndex;
+      const float *r = _hostSampleBufR.data() + _hostSampleBufRIndex;
+      float *block = out + done * 2;
+      uint32_t clipped = 0;
+      for (size_t i = 0; i < run; i++) {
+        clipped += (l[i] > 1.0f || l[i] < -1.0f) +
+                   (r[i] > 1.0f || r[i] < -1.0f);
+        block[i * 2] = std::clamp(l[i], -1.0f, 1.0f);
+        block[i * 2 + 1] = std::clamp(r[i], -1.0f, 1.0f);
+      }
+      if (clipped)
+        _numClippedSamples.fetch_add(clipped, std::memory_order_relaxed);
+      _hostSampleBufRIndex += (int) run;
+      _framesDelivered += run;
+      done += run;
+    }
     return 0;
   }
 
