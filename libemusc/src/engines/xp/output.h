@@ -58,7 +58,11 @@ struct xp_output {
   unsigned sections;
   /* The DAC's zero-order hold. See output.cc for the measurement. */
   float hold[XP_OUTPUT_HOLD_TAPS];
-  float hold_z[2][XP_OUTPUT_HOLD_TAPS];
+  /* The hold's history, as left/right frames in a ring every frame of
+     which is stored twice, XP_OUTPUT_HOLD_TAPS apart: the newest frame is
+     at hold_pos, which walks down, and the frame t back is at hold_pos + t
+     with no wrap anywhere in the tap loop. */
+  float hold_z[2 * XP_OUTPUT_HOLD_TAPS][2];
   unsigned hold_taps;
   unsigned hold_pos;
   /* The DC blocker, which lived inline in xp_device.c until it was
