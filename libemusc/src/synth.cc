@@ -1170,7 +1170,13 @@ void Synth::set_audio_format(uint32_t sampleRate, uint8_t channels)
   _midiInputFree = 0.0;
   midiMutex.unlock();
 
+  // A second call replaces the parts of the first: appending would leave
+  // two parts on every channel, and growing the vector copies parts that
+  // each own a mutex.
+  _parts.clear();
   _init_parts();
+  _hostSampleBufRIndex = 0;
+  _hostSampleBufWIndex = 0;
 
   _hostSampleBufL.resize(std::ceil(256 * sampleRate / 32000.0) + 1);
   _hostSampleBufR.resize(std::ceil(256 * sampleRate / 32000.0) + 1);
