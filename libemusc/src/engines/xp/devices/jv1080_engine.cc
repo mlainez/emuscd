@@ -4515,18 +4515,29 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
         efx_tap_process(engine, efxL, efxR, efxWetL, efxWetR, n);
       else
         efx_process(engine, efxL, efxR, efxWetL, efxWetR, n);
+      /* What the loop reads of the engine, taken once: its stores into
+         the float buses could be to any float the engine holds, so each
+         would otherwise be read again on every frame. */
+      const float level = engine->efx_level;
+      const float wet = engine->efx_wet, dry = engine->efx_dry;
+      const float outputLevel = engine->efx_output_level;
+      const float chorusSend = engine->efx_chorus_send;
+      const float reverbSend = engine->efx_reverb_send;
+      const bool shelfOn = engine->efx_shelf_on;
+      const bool shelfFlat[2] = {
+        engine->efx_shelf_gain[0] == kEfxShelfFlat,
+        engine->efx_shelf_gain[1] == kEfxShelfFlat,
+      };
       for (size_t k = 0; k < n; ++k) {
-        float l = engine->efx_level *
-          (engine->efx_wet * efxWetL[k] + engine->efx_dry * efxL[k]);
-        float r = engine->efx_level *
-          (engine->efx_wet * efxWetR[k] + engine->efx_dry * efxR[k]);
-        if (engine->efx_shelf_on)
+        float l = level * (wet * efxWetL[k] + dry * efxL[k]);
+        float r = level * (wet * efxWetR[k] + dry * efxR[k]);
+        if (shelfOn)
           for (unsigned s = 0; s < 2u; ++s) {
             struct xp_stereo_eq_shelf *sh = &engine->efx_shelf[s];
             /* Gain 15 is the triple (1, -a, a), an identity; it is run as
                one, with the state kept on the signal it would have held,
                so a factory-flat type renders exactly as it did. */
-            if (engine->efx_shelf_gain[s] == kEfxShelfFlat) {
+            if (shelfFlat[s]) {
               sh->x1[0] = sh->y1[0] = l;
               sh->x1[1] = sh->y1[1] = r;
               continue;
@@ -4534,15 +4545,16 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
             l = stereo_eq_shelf_run(sh, 0, l);
             r = stereo_eq_shelf_run(sh, 1, r);
           }
-        stereo[(done + k) * 2u] += engine->efx_output_level * l;
-        stereo[(done + k) * 2u + 1u] += engine->efx_output_level * r;
+        stereo[(done + k) * 2u] += outputLevel * l;
+        stereo[(done + k) * 2u + 1u] += outputLevel * r;
         float mono = 0.5f * (l + r);
-        csend[k] += engine->efx_chorus_send * mono;
-        send[k] += engine->efx_reverb_send * mono;
-        if (engine->efx_reverb_send > 0.0f)
-          sending = true;
+        csend[k] += chorusSend * mono;
+        send[k] += reverbSend * mono;
       }
+      if (reverbSend > 0.0f)
+        sending = true;
     }
+
     /* The chorus's wet signal is formed once and then returned through up
        to two paths, because that is what the firmware does: the level
        lands in the dry-mix return register `XP 0x333E`, the reverb-send
