@@ -213,8 +213,19 @@ void updateSlotPitch(struct xp_engine *engine,
       lfoPitchOffset(engine, slot, note->part),
     pitch_envelope_sum(&slot->component.pitch_envelope,
                         &slot->component.pitch_release));
-  oscillator_set_step(&slot->component.oscillator,
-                       pitch_word_rate(word, engine->renderer->output_rate));
+  /* A voice without vibrato or a glide composes the same word period
+     after period, and the rate is a function of the word and the output
+     rate alone. */
+  const double outputRate = engine->renderer->output_rate;
+  struct xp_engine_pitch_rate *memo = engine->pitch_rates +
+    word % (sizeof engine->pitch_rates / sizeof engine->pitch_rates[0]);
+  if (memo->word != word || memo->output_rate != outputRate ||
+      !(outputRate > 0.0)) {
+    memo->word = word;
+    memo->output_rate = outputRate;
+    memo->rate = pitch_word_rate(word, outputRate);
+  }
+  oscillator_set_step(&slot->component.oscillator, memo->rate);
 }
 
 void freeNoteIfEmpty(struct xp_engine *engine, uint8_t noteIndex)

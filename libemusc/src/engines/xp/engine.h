@@ -230,6 +230,14 @@ struct xp_engine_stage_taps {
   float *after_lfo;    /* ... times the amplitude LFO and note gain */
 };
 
+/* pitch_word_rate's result for one pitch word at one output rate. An
+   output rate of zero, which no renderer has, marks an entry unused. */
+struct xp_engine_pitch_rate {
+  uint32_t word;
+  double output_rate;
+  double rate;
+};
+
 struct xp_engine {
   const struct xp_renderer *renderer;
   struct xp_engine_shared_lfo shared_lfo[XP_ENGINE_SHARED_LFO_COUNT];
@@ -275,6 +283,8 @@ struct xp_engine {
   /* Where engine_render_with_send runs its voices, or null to run them on
      the calling thread; not owned. See engine_set_worker_pool. */
   EmuSC::Xp::WorkerPool *pool;
+  /* The rates updateSlotPitch last computed, by pitch word. */
+  struct xp_engine_pitch_rate pitch_rates[64];
   /* Owned; allocated by engine_init. */
   EmuSC::Xp::EngineSegment *segment;
 };
