@@ -43,3 +43,10 @@ endif()
 set_target_properties(emusc-render PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS OFF C_STANDARD 99 C_EXTENSIONS OFF)
 
 install(TARGETS emusc-render DESTINATION bin)
+
+if(BUILD_TESTING)
+  add_executable(smf_to_sample_test tests/smf_to_sample_test.cc smf.cc)
+  set_target_properties(smf_to_sample_test PROPERTIES CXX_STANDARD 17 CXX_EXTENSIONS OFF)
+  target_compile_options(smf_to_sample_test PRIVATE -UNDEBUG)
+  add_test(NAME smf_to_sample_test COMMAND smf_to_sample_test)
+endif()
