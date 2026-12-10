@@ -78,9 +78,16 @@ private:
   std::function<void(void)> _firstRunCompleteCallback = NULL;
   bool _firstRunComplete;
 
-  // Called once per output sample; defined inline in wave_oscillator.cc so it
-  // folds into get_sample_set()'s loop instead of costing a call per sample.
-  inline float _interpolate(const float *pcm, int lastSample);
+  // Defined inline in wave_oscillator.cc so they fold into the block loops
+  // instead of costing a call per sample.
+  inline int _render(Pitch *pitch, float bendScale, const float *pcm,
+                     float *out, int first);
+  inline void _step_index(void);
+  static inline float _interpolate(float s0, float s1, float s2, float s3,
+                                   float phase);
+
+  void _render_clamped(Pitch *pitch, float bendScale, const float *pcm,
+                       int lastSample, float *out);
 
   // _interpolationLUT scaled to [0, 1). Every Q12 entry fits a float's
   // mantissa and 4096 is a power of two, so each value is exact.
