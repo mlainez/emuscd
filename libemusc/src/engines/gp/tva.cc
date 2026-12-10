@@ -1211,8 +1211,10 @@ void TVA::_slew_function_dynvol(uint16_t mode)
     return;
   }
 
+  int volmul[256];
+  _tvDyn.tick_block(mode, _dynLevelEC, 0, volmul, 256);
   for (int i = 0; i < 256; i++)
-    _slewDynGain[i] = _tvDyn.tick(mode, _dynLevelEC, 0) / 16384.0f;
+    _slewDynGain[i] = volmul[i] / 16384.0f;
 
   _dynLevel = _dynLevelEC << 1;
 }
