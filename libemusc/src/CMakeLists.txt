@@ -290,6 +290,8 @@ if(BUILD_TESTING)
   xp_test(xp_eq_test ${XP_JV1080_SOURCES} engines/xp/devices/sc88.cc engines/xp/eq.cc engines/xp/rom.cc)
   xp_test(xp_output_test engines/xp/output.cc)
   xp_test(xp_worker_pool_test engines/xp/common/worker_pool.cc)
+  xp_test(xp_jv1080_resample_test engines/xp/devices/jv1080_resample.cc
+    engines/xp/common/worker_pool.cc)
 
   add_executable(gp_random_test ../tests/gp_random_test.cc engines/gp/random.cc)
   target_include_directories(gp_random_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

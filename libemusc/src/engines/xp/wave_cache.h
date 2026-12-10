@@ -24,6 +24,10 @@ extern "C" {
    of growing the table. */
 #define XP_WAVE_CACHE_ENTRIES 512
 #define XP_WAVE_CACHE_BYTES ((size_t)64 << 20)
+/* Chains the occupied entries hang on, by key and by buffer, so a note
+   finds its entry and a finished voice gives one back without reading
+   the whole table. A power of two. */
+#define XP_WAVE_CACHE_BUCKETS 256
 
 struct xp_wave_cache_entry {
   /* Null marks an empty entry. */
@@ -40,6 +44,10 @@ struct xp_wave_cache_entry {
      back through wave_cache_release. */
   unsigned refs;
   uint64_t last_use;
+  /* The next entry on this one's key chain and on its buffer chain, as
+     its index plus one; zero ends a chain. */
+  uint16_t key_next;
+  uint16_t pcm_next;
 };
 
 struct xp_wave_cache {
@@ -47,6 +55,10 @@ struct xp_wave_cache {
   uint64_t clock;
   /* Decoded bytes the entries hold. */
   size_t bytes;
+  /* The first entry of each chain, as its index plus one, so that a
+     zeroed cache is an empty one. */
+  uint16_t by_key[XP_WAVE_CACHE_BUCKETS];
+  uint16_t by_pcm[XP_WAVE_CACHE_BUCKETS];
   /* Where the cache is shared with a prefetching thread, the lock every
      call here takes; null where one thread owns the cache. Not owned. */
   EmuSC::Xp::BackgroundWorker *guard;

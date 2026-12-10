@@ -172,6 +172,9 @@ struct XpJv1080Voice {
   const int32_t *pcm;
   size_t pcm_count;
   double position;               /* fractional index into pcm */
+  /* The whole part `position` last had when it was read, which the next
+     read starts its search from. */
+  int32_t position_whole;
   double increment;              /* wave samples per output sample */
   double step_ceiling;           /* the most the read head may advance */
   double bend_ratio;             /* the bender's share, 1 at centre */
@@ -249,6 +252,9 @@ struct XpJv1080Voice {
      a zeroed voice starts with a matching pair. */
   double envelope_units;
   double envelope_units_amplitude;
+  /* The level table's interval the envelope last read in, tried first on
+     the next read. Any value is safe: it is checked before it is used. */
+  unsigned envelope_interval;
   /* EMUSC_LEGACY_DSP_FAST carries the level read between exact reads by
      one ratio per sample, valid inside one segment and one interval of the
      level table. Declared in both tiers: the struct crosses the engine's

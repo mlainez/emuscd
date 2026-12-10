@@ -1089,7 +1089,18 @@ struct Engine {
   /* Parts whose records changed since their waves were last queued, bit
      kParts for the rhythm set. */
   uint32_t prefetch_parts;
+  /* Where `prefetch` has no thread, the spans it would have been given:
+     a ring the render call works through one span at a time, so that a
+     patch's waves are still decoded ahead of its notes and no single
+     call pays for more than one. Null where there is a thread. */
+  BackgroundWorker::Item *prefetch_ring;
+  unsigned prefetch_ring_head;
+  unsigned prefetch_ring_count;
 };
+
+/* Spans `prefetch_ring` holds; a full ring drops what is queued next,
+   which leaves that span to the note that needs it. */
+const unsigned kPrefetchRing = 1024u;
 
 void voice_batch_free(struct VoiceBatch *batch);
 
@@ -1842,9 +1853,21 @@ void efx_time_control_refresh(struct Engine *engine)
    harmonic 0.26 to 0.37 against 1/3 and fifth 0.18 to 0.24 against 1/5 -
    with a duty of 0.484 to 0.502. A sawtooth would put the duty far from a
    half and a strong second harmonic in the deviation; neither is there. */
+/* std::floor without the library call, which the baseline x86 targets
+   have no instruction for: the truncation, stepped down where it lies
+   above. A value past an int32_t's range goes to the library, and a whole
+   one is its own floor, sign of zero included. */
+inline double floor_of(double x)
+{
+  if (!(x > -2147483648.0 && x < 2147483648.0))
+    return std::floor(x);
+  const double whole = (double)(int32_t)x;
+  return whole > x ? whole - 1.0 : (whole == x ? x : whole);
+}
+
 float efx_mod_shape(unsigned shape, double phase)
 {
-  phase -= std::floor(phase);
+  phase -= floor_of(phase);
   if (shape == kEfxModParabola) {
     /* zero at the middle of the cycle, full sweep at its ends, so the
        delay runs upward from the nominal and its VELOCITY ramps linearly
@@ -2891,26 +2914,62 @@ void prefetch_wave(void *context, const BackgroundWorker::Item &item)
                             &span);
 }
 
+/* The spans one part's records decode to, each kept once: `spans` in
+   the order they were found and `slot` an open-addressed table of their
+   indices plus one. */
+struct SpanSet {
+  enum { kSpans = 512, kSlots = 1024 };
+  BackgroundWorker::Item spans[kSpans];
+  uint16_t slot[kSlots];
+  unsigned count;
+};
+
+/* True where `item` is new to `set` and has been added; false where it
+   is already there, or the set is full. */
+bool span_set_add(struct SpanSet *set, const BackgroundWorker::Item &item)
+{
+  uint32_t h = item.b * UINT32_C(2654435761) ^ item.c * UINT32_C(40503) ^
+    item.a;
+  unsigned at = (h ^ h >> 16) & (SpanSet::kSlots - 1u);
+  for (; set->slot[at]; at = (at + 1u) & (SpanSet::kSlots - 1u)) {
+    const BackgroundWorker::Item &held = set->spans[set->slot[at] - 1u];
+    if (held.a == item.a && held.b == item.b && held.c == item.c)
+      return false;
+  }
+  if (set->count == (unsigned)SpanSet::kSpans)
+    return false;
+  set->spans[set->count++] = item;
+  set->slot[at] = (uint16_t)set->count;
+  return true;
+}
+
+/* Hands a span to the prefetch thread, or to the ring where there is
+   none. */
+void queue_span(struct Engine *engine, const BackgroundWorker::Item &item)
+{
+  if (!engine->prefetch_ring) {
+    engine->prefetch->post(item);
+    return;
+  }
+  if (engine->prefetch_ring_count == kPrefetchRing)
+    return;
+  engine->prefetch_ring[(engine->prefetch_ring_head +
+                         engine->prefetch_ring_count) % kPrefetchRing] = item;
+  ++engine->prefetch_ring_count;
+}
+
 /* Every span a record can decode at any key, each queued once. */
 void queue_record(struct Engine *engine, const struct XpVoiceFieldMap *fields,
-                  const uint8_t *record, int keyShift,
-                  BackgroundWorker::Item *seen, unsigned *seenCount,
-                  unsigned seenCapacity, unsigned firstKey, unsigned keys)
+                  const uint8_t *record, int keyShift, struct SpanSet *seen,
+                  unsigned firstKey, unsigned keys)
 {
   for (unsigned key = firstKey; key < firstKey + keys && key < 128u; ++key) {
     BackgroundWorker::Item item;
     if (!jv1080_voice_decode_span(&engine->rom, fields, record, key, keyShift,
                                   &item.a, &item.b, &item.c))
       continue;
-    bool queued = false;
-    for (unsigned i = 0; i < *seenCount && !queued; ++i)
-      queued = seen[i].a == item.a && seen[i].b == item.b &&
-        seen[i].c == item.c;
-    if (queued)
-      continue;
-    if (*seenCount < seenCapacity)
-      seen[(*seenCount)++] = item;
-    engine->prefetch->post(item);
+    if (span_set_add(seen, item))
+      queue_span(engine, item);
   }
 }
 
@@ -2925,23 +2984,35 @@ void queue_prefetch(struct Engine *engine)
   if (!engine->prefetch)
     return;
   const struct XpDeviceProfile *profile = xp_profile(&engine->rom);
-  static thread_local BackgroundWorker::Item seen[512];
+  static thread_local struct SpanSet seen;
   for (unsigned part = 0; part < kParts; ++part) {
     if (!(marked & (UINT32_C(1) << part)) || part == profile->rhythmPartIndex)
       continue;
-    unsigned count = 0;
+    std::memset(seen.slot, 0, sizeof seen.slot);
+    seen.count = 0;
     int keyShift = (int)(int8_t)engine->parts[part]
       .part[profile->partFieldKeyShift];
     for (unsigned t = 0; t < XP_JV1080_TONES_PER_PATCH; ++t)
       queue_record(engine, &profile->toneFields, engine->parts[part].tone[t],
-                   keyShift, seen, &count, 512u, 0u, 128u);
+                   keyShift, &seen, 0u, 128u);
   }
   if (marked & (UINT32_C(1) << kParts)) {
-    unsigned count = 0;
+    std::memset(seen.slot, 0, sizeof seen.slot);
+    seen.count = 0;
     for (unsigned k = 0; k < kRhythmKeys; ++k)
       queue_record(engine, &profile->rhythmNoteFields, engine->rhythm.note[k],
-                   0, seen, &count, 512u, profile->rhythmFirstKey + k, 1u);
+                   0, &seen, profile->rhythmFirstKey + k, 1u);
   }
+}
+
+/* One span off the ring and into the cache, on the calling thread. */
+void prefetch_from_ring(struct Engine *engine)
+{
+  const BackgroundWorker::Item item =
+    engine->prefetch_ring[engine->prefetch_ring_head];
+  engine->prefetch_ring_head = (engine->prefetch_ring_head + 1u) % kPrefetchRing;
+  --engine->prefetch_ring_count;
+  prefetch_wave(engine, item);
 }
 
 /* Load a factory patch into a part, which is what a program change does
@@ -3057,6 +3128,12 @@ bool engine_create(void **state, const struct xp_rom *rom,
   engine->prefetch = new (std::nothrow) BackgroundWorker(prefetch_wave,
                                                         engine);
   engine->wave_cache.guard = engine->prefetch;
+  /* A worker with no thread takes nothing, this span included: no bank
+     has its number, so a worker that does take it decodes nothing. */
+  const BackgroundWorker::Item none = { XP_WAVE_BANK_COUNT, 0u, 0u };
+  if (engine->prefetch && !engine->prefetch->post(none))
+    engine->prefetch_ring = (BackgroundWorker::Item *)
+      std::malloc(kPrefetchRing * sizeof *engine->prefetch_ring);
   power_on_parts(engine);
   *state = engine;
   return true;
@@ -3070,6 +3147,8 @@ void engine_free(void *state)
   /* First: its thread decodes into the cache freed below. */
   delete engine->prefetch;
   engine->prefetch = nullptr;
+  std::free(engine->prefetch_ring);
+  engine->prefetch_ring = nullptr;
   engine->wave_cache.guard = nullptr;
   for (unsigned i = 0; i < kMaxVoices; ++i)
     free_voice(engine->voices + i);
@@ -4313,8 +4392,8 @@ struct VoiceBatch {
 };
 
 /* Below this many frames a chunk renders its voices on the calling thread:
-   the resampling path asks for one native frame at a time, which leaves a
-   worker nothing to do but wait. */
+   a run cut short by the next MIDI event leaves a worker less to do than
+   waking it costs. */
 const size_t kThreadedMinFrames = 32u;
 
 void voice_batch_free(struct VoiceBatch *batch)
@@ -4503,18 +4582,29 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
         efx_tap_process(engine, efxL, efxR, efxWetL, efxWetR, n);
       else
         efx_process(engine, efxL, efxR, efxWetL, efxWetR, n);
+      /* What the loop reads of the engine, taken once: its stores into
+         the float buses could be to any float the engine holds, so each
+         would otherwise be read again on every frame. */
+      const float level = engine->efx_level;
+      const float wet = engine->efx_wet, dry = engine->efx_dry;
+      const float outputLevel = engine->efx_output_level;
+      const float chorusSend = engine->efx_chorus_send;
+      const float reverbSend = engine->efx_reverb_send;
+      const bool shelfOn = engine->efx_shelf_on;
+      const bool shelfFlat[2] = {
+        engine->efx_shelf_gain[0] == kEfxShelfFlat,
+        engine->efx_shelf_gain[1] == kEfxShelfFlat,
+      };
       for (size_t k = 0; k < n; ++k) {
-        float l = engine->efx_level *
-          (engine->efx_wet * efxWetL[k] + engine->efx_dry * efxL[k]);
-        float r = engine->efx_level *
-          (engine->efx_wet * efxWetR[k] + engine->efx_dry * efxR[k]);
-        if (engine->efx_shelf_on)
+        float l = level * (wet * efxWetL[k] + dry * efxL[k]);
+        float r = level * (wet * efxWetR[k] + dry * efxR[k]);
+        if (shelfOn)
           for (unsigned s = 0; s < 2u; ++s) {
             struct xp_stereo_eq_shelf *sh = &engine->efx_shelf[s];
             /* Gain 15 is the triple (1, -a, a), an identity; it is run as
                one, with the state kept on the signal it would have held,
                so a factory-flat type renders exactly as it did. */
-            if (engine->efx_shelf_gain[s] == kEfxShelfFlat) {
+            if (shelfFlat[s]) {
               sh->x1[0] = sh->y1[0] = l;
               sh->x1[1] = sh->y1[1] = r;
               continue;
@@ -4522,15 +4612,16 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
             l = stereo_eq_shelf_run(sh, 0, l);
             r = stereo_eq_shelf_run(sh, 1, r);
           }
-        stereo[(done + k) * 2u] += engine->efx_output_level * l;
-        stereo[(done + k) * 2u + 1u] += engine->efx_output_level * r;
+        stereo[(done + k) * 2u] += outputLevel * l;
+        stereo[(done + k) * 2u + 1u] += outputLevel * r;
         float mono = 0.5f * (l + r);
-        csend[k] += engine->efx_chorus_send * mono;
-        send[k] += engine->efx_reverb_send * mono;
-        if (engine->efx_reverb_send > 0.0f)
-          sending = true;
+        csend[k] += chorusSend * mono;
+        send[k] += reverbSend * mono;
       }
+      if (reverbSend > 0.0f)
+        sending = true;
     }
+
     /* The chorus's wet signal is formed once and then returned through up
        to two paths, because that is what the firmware does: the level
        lands in the dry-mix return register `XP 0x333E`, the reverb-send
@@ -4565,11 +4656,13 @@ void jv_render_native(struct Engine *engine, float *stereo, size_t frames)
   }
 }
 
-/* The host's frames. Each one takes the engine forward only as far as it
-   needs, so a parameter or note arriving between two host frames reaches
-   the next 32 kHz sample. That sample sits half a kernel ahead of the one
-   the host frame is centred on: an event reaches the output
-   kJvResampleHalf / 32000 s - 1 ms - after the frame it arrived at. */
+/* The host's frames. No event arrives inside one call, so the engine's own
+   frames are rendered a block at a time, and never further than the last
+   host frame of the call needs: a parameter or note arriving between two
+   calls reaches the next 32 kHz sample. That sample sits half a kernel
+   ahead of the one the host frame is centred on: an event reaches the
+   output kJvResampleHalf / 32000 s - 1 ms - after the frame it arrived
+   at. */
 void engine_render_jv(void *state, float *stereo, size_t frames)
 {
   struct Engine *engine = (struct Engine *)state;
@@ -4577,20 +4670,25 @@ void engine_render_jv(void *state, float *stereo, size_t frames)
     return;
   if (engine->prefetch_parts)
     queue_prefetch(engine);
+  if (engine->prefetch_ring_count)
+    prefetch_from_ring(engine);
   if (!engine->resampling) {
     jv_render_native(engine, stereo, frames);
     return;
   }
-  for (size_t f = 0; f < frames; ++f) {
-    while (jv_resampler_needs_input(&engine->resampler)) {
-      float native[2] = {0.0f, 0.0f};
-      jv_render_native(engine, native, 1u);
-      jv_resampler_push(&engine->resampler, native[0], native[1]);
+  float native[kJvResampleBlock * 2];
+  for (size_t f = 0; f < frames;) {
+    size_t input;
+    size_t outputs =
+      jv_resampler_plan(&engine->resampler, frames - f, &input);
+    if (input) {
+      std::memset(native, 0, input * 2u * sizeof *native);
+      jv_render_native(engine, native, input);
+      jv_resampler_push(&engine->resampler, native, input);
     }
-    float l, r;
-    jv_resampler_pull(&engine->resampler, &l, &r);
-    stereo[2u * f] += l;
-    stereo[2u * f + 1u] += r;
+    jv_resampler_pull(&engine->resampler, stereo + f * 2u, outputs,
+                      engine->pool);
+    f += outputs;
   }
 }
 
