@@ -229,6 +229,13 @@ void tvf_audio_reset(struct xp_tvf_audio_state *state);
 float tvf_audio_process_provisional(void *user, struct xp_tvf_audio_state *state,
                                      const struct xp_tvf_registers *registers,
                                      double periodFraction, float input);
+/* tvf_audio_process_provisional over `count` consecutive samples in place,
+ * bit for bit: samples[i] at periodFractions[i], with what depends only on
+ * the registers taken out of the loop. */
+void tvf_audio_process_block_provisional(
+  void *user, struct xp_tvf_audio_state *state,
+  const struct xp_tvf_registers *registers, const double *periodFractions,
+  float *samples, size_t count);
 
 }}  // namespace EmuSC::Xp
 #endif

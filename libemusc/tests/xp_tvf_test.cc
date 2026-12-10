@@ -97,10 +97,82 @@ static void check_coefficient_table(void)
   }
 }
 
+/* The block call is the per-sample call over the same samples, bit for
+   bit, in what it returns and in the state it leaves: a register settled,
+   one still gliding in the first quarter of the period, each output type,
+   the fixed tuple, with and without the shared table, and cut at every
+   kind of place a segment is cut. */
+static void check_block(void)
+{
+  static const uint32_t pairs[][2] = {
+    {0x10000, 0x10000}, {0x10000, 0x14000}, {0x3a000, 0x02000},
+    {0, 0x1fff8}, {0x1fff8, 0}, {0x123, 0x124}
+  };
+  static const uint32_t resonances[] = {0, 0x1000, 0x20000, 0x7f000, 0xfe000};
+  static const uint16_t selects[] = {0x0000, 0x0400, 0x0800};
+  static const size_t cuts[] = {1, 2, 7, 64, 353};
+  static const double rates[] = {32000.0, 44100.0};
+  static double fractions[2048];
+  static float input[2048], stepped[2048], blocked[2048];
+  const size_t count = sizeof input / sizeof input[0];
+  uint32_t seed = 12345;
+  for (size_t i = 0; i < count; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    input[i] = (float)(int32_t)(seed >> 8) / 16777216.0f - 0.5f;
+    /* Six periods' worth, so every fraction from 0 to just under 1 comes
+       round more than once. */
+    fractions[i] = fmod((double)i * 0.0031, 1.0);
+  }
+  fractions[5] = -0.5;
+  fractions[6] = 1.5;
+  for (double rate : rates) {
+    struct xp_tvf_coefficients table;
+    assert(tvf_coefficients_init(&table, rate));
+    for (int shared = 0; shared < 2; ++shared)
+      for (const uint32_t *pair : pairs)
+        for (uint32_t resonance : resonances)
+          for (uint16_t select : selects)
+            for (int fixed = 0; fixed < 2; ++fixed)
+              for (size_t cut : cuts) {
+                struct xp_tvf_registers registers;
+                struct xp_tvf_audio_state one, many;
+                void *user = shared ? &table : NULL;
+                memset(&registers, 0, sizeof registers);
+                registers.frequency_current = pair[0];
+                registers.frequency_target = pair[1];
+                registers.frequency_interpolation = 0x4100;
+                registers.resonance_current = resonance;
+                registers.filter_select = select;
+                registers.fixed_tuple = fixed != 0;
+                tvf_audio_reset(&one);
+                tvf_audio_reset(&many);
+                for (size_t i = 0; i < count; ++i)
+                  stepped[i] = tvf_audio_process_provisional(
+                    user, &one, &registers, fractions[i], input[i]);
+                memcpy(blocked, input, sizeof blocked);
+                for (size_t at = 0; at < count; at += cut)
+                  tvf_audio_process_block_provisional(
+                    user, &many, &registers, fractions + at, blocked + at,
+                    count - at < cut ? count - at : cut);
+                assert(!memcmp(stepped, blocked, sizeof stepped));
+                assert(one.integrator_low == many.integrator_low &&
+                       one.integrator_band == many.integrator_band &&
+                       one.memo_valid == many.memo_valid &&
+                       one.memo_word == many.memo_word &&
+                       one.memo_g == many.memo_g &&
+                       one.bound_valid == many.bound_valid &&
+                       one.memo_resonance == many.memo_resonance &&
+                       one.memo_bound == many.memo_bound);
+              }
+    tvf_coefficients_destroy(&table);
+  }
+}
+
 int main()
 {
   check_anchor();
   check_coefficient_table();
+  check_block();
 
   static const uint8_t vectors[16] = {
     0x00, 0x00, 0x02, 0x00, 0xff, 0xff, 0xff, 0xff,

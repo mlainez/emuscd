@@ -2,6 +2,7 @@
 #include "tvf.h"
 
 #include "common/constants.h"
+#include "common/float_convert.h"
 #include "devices/sc88.h"
 #include "tva.h"
 #include "../common/dsp_kernels.h"
@@ -783,6 +784,90 @@ float tvf_audio_process_provisional(void *user, struct xp_tvf_audio_state *state
     signal = ((registers->filter_select >> 10) & 3u) == 2u ? high : lp;
   }
   return signal;
+}
+
+
+void tvf_audio_process_block_provisional(
+  void *user, struct xp_tvf_audio_state *state,
+  const struct xp_tvf_registers *registers, const double *periodFractions,
+  float *samples, size_t count)
+{
+  if (!state || !registers || !periodFractions || !samples ||
+      registers->fixed_tuple)
+    return;
+  static_assert(XP_TVF_SECTIONS == 1,
+                "the block filter runs the one section there is");
+  /* Everything tvf_audio_process_provisional derives from the registers
+     alone, once: they do not move inside a block. */
+  struct xp_tvf_coefficients *table = (struct xp_tvf_coefficients *)user;
+  const uint32_t target = registers->frequency_target;
+  const bool settled = registers->frequency_current == target;
+  const double current = (double)registers->frequency_current;
+  const double gap = (double)target - registers->frequency_current;
+  double damping = (double)registers->resonance_current / kXpTvfQUnity;
+  if (damping < 0.05)
+    damping = 0.05;
+  else if (damping > 4.0)
+    damping = 4.0;
+  const float d = (float)damping;
+  float bound;
+  if (state->bound_valid &&
+      state->memo_resonance == registers->resonance_current) {
+    bound = state->memo_bound;
+  } else {
+    bound = 0.99f * (std::sqrt(d * d + 4.0f) - d);
+    state->memo_resonance = registers->resonance_current;
+    state->memo_bound = bound;
+    state->bound_valid = true;
+  }
+  const bool highPass = ((registers->filter_select >> 10) & 3u) == 2u;
+  float lp = state->integrator_low;
+  float bp = state->integrator_band;
+  uint32_t memoWord = state->memo_word;
+  double memoG = state->memo_g;
+  bool memoValid = state->memo_valid;
+  float f = (float)memoG;
+  if (f > bound)
+    f = bound;
+  for (size_t i = 0; i < count; ++i) {
+    double fraction = periodFractions[i];
+    if (fraction < 0.0)
+      fraction = 0.0;
+    else if (fraction > 1.0)
+      fraction = 1.0;
+    /* frequencyProgress is 1 from a quarter of the period on, and the
+       register is then the target itself: the current word plus the whole
+       gap, two integers a double adds exactly. So is a register that has
+       no gap to cross. Only a register still on its way is interpolated. */
+    const double progress = 4.0 * fraction;
+    const uint32_t word = settled || progress >= 1.0
+      ? target
+      : xp_truncate_to_uint32(current + progress * gap + 0.5);
+    if (!memoValid || memoWord != word) {
+      if (table && table->g && word < XP_TVF_NYQUIST_WORD) {
+        float entry = table->g[word].load(std::memory_order_relaxed);
+        if (entry == 0.0f) {
+          entry = (float)coefficientForWord(word, table->rate);
+          table->g[word].store(entry, std::memory_order_relaxed);
+        }
+        memoG = entry;
+      } else {
+        memoG = coefficientForWord(word, table ? table->rate : kXpNativeRate);
+      }
+      memoWord = word;
+      memoValid = true;
+      f = (float)memoG;
+      if (f > bound)
+        f = bound;
+    }
+    const float high = svf_step(samples[i], f, d, lp, bp);
+    samples[i] = highPass ? high : lp;
+  }
+  state->integrator_low = lp;
+  state->integrator_band = bp;
+  state->memo_word = memoWord;
+  state->memo_g = memoG;
+  state->memo_valid = memoValid;
 }
 
 }}  // namespace EmuSC::Xp
