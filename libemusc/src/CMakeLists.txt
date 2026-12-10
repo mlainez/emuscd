@@ -470,4 +470,18 @@ if(BUILD_TESTING)
   set_target_properties(synth_mode_lock_test PROPERTIES CXX_EXTENSIONS OFF)
   add_test(NAME synth_mode_lock_test COMMAND synth_mode_lock_test)
   set_property(TEST synth_mode_lock_test PROPERTY SKIP_RETURN_CODE 77)
+
+  # What a host may do to a Synth without changing its output. Runs on every
+  # device whose ROMs are given.
+  add_executable(synth_host_render_test ../tests/synth_host_render_test.cc)
+  target_include_directories(synth_host_render_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(synth_host_render_test PRIVATE emusc_static)
+  if(MSVC)
+    target_compile_options(synth_host_render_test PRIVATE /UNDEBUG)
+  else()
+    target_compile_options(synth_host_render_test PRIVATE -UNDEBUG)
+  endif()
+  set_target_properties(synth_host_render_test PROPERTIES CXX_EXTENSIONS OFF)
+  add_test(NAME synth_host_render_test COMMAND synth_host_render_test)
+  set_property(TEST synth_host_render_test PROPERTY SKIP_RETURN_CODE 77)
 endif()
