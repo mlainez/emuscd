@@ -2,6 +2,14 @@ cmake_minimum_required(VERSION 3.8...3.30)
 
 configure_file(config.h.in config.h)
 
+# The tests and probes here compile engine sources themselves, and do so in
+# the libraries' own dialect: GCC's GNU dialects keep x87 doubles at full
+# width across assignments (-fexcess-precision=fast), so on 32-bit x86 a
+# copy built as gnu++17 computes other values than the library it tests.
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
 # Only worker_pool.cc reads EMUSC_RENDER_THREADS, and the pool's class layout
 # does not depend on it, so it is set on that one file rather than carried by
 # every target that compiles it. Every target this directory builds links the

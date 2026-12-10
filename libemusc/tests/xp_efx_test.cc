@@ -14,6 +14,7 @@
  *
  * Needs the device's own control ROM and reports skipped without it.
  */
+#define _USE_MATH_DEFINES  /* M_PI, which ISO C++ does not declare */
 #include "engines/xp/devices/jv1080.h"
 #include "engines/xp/drive.h"
 #include "engines/xp/efx.h"

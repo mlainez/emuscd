@@ -10,6 +10,7 @@
  * Needs the held ROMs: JV1080_CONTROL_ROM and JV1080_WAVE_ROMS (four
  * comma-separated paths). Skipped without them.
  */
+#define _USE_MATH_DEFINES  /* M_PI, which ISO C++ does not declare */
 #include "engines/xp/device.h"
 
 #include <algorithm>
