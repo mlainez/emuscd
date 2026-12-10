@@ -2903,26 +2903,47 @@ void prefetch_wave(void *context, const BackgroundWorker::Item &item)
                             &span);
 }
 
+/* The spans one part's records decode to, each kept once: `spans` in
+   the order they were found and `slot` an open-addressed table of their
+   indices plus one. */
+struct SpanSet {
+  enum { kSpans = 512, kSlots = 1024 };
+  BackgroundWorker::Item spans[kSpans];
+  uint16_t slot[kSlots];
+  unsigned count;
+};
+
+/* True where `item` is new to `set` and has been added; false where it
+   is already there, or the set is full. */
+bool span_set_add(struct SpanSet *set, const BackgroundWorker::Item &item)
+{
+  uint32_t h = item.b * UINT32_C(2654435761) ^ item.c * UINT32_C(40503) ^
+    item.a;
+  unsigned at = (h ^ h >> 16) & (SpanSet::kSlots - 1u);
+  for (; set->slot[at]; at = (at + 1u) & (SpanSet::kSlots - 1u)) {
+    const BackgroundWorker::Item &held = set->spans[set->slot[at] - 1u];
+    if (held.a == item.a && held.b == item.b && held.c == item.c)
+      return false;
+  }
+  if (set->count == (unsigned)SpanSet::kSpans)
+    return false;
+  set->spans[set->count++] = item;
+  set->slot[at] = (uint16_t)set->count;
+  return true;
+}
+
 /* Every span a record can decode at any key, each queued once. */
 void queue_record(struct Engine *engine, const struct XpVoiceFieldMap *fields,
-                  const uint8_t *record, int keyShift,
-                  BackgroundWorker::Item *seen, unsigned *seenCount,
-                  unsigned seenCapacity, unsigned firstKey, unsigned keys)
+                  const uint8_t *record, int keyShift, struct SpanSet *seen,
+                  unsigned firstKey, unsigned keys)
 {
   for (unsigned key = firstKey; key < firstKey + keys && key < 128u; ++key) {
     BackgroundWorker::Item item;
     if (!jv1080_voice_decode_span(&engine->rom, fields, record, key, keyShift,
                                   &item.a, &item.b, &item.c))
       continue;
-    bool queued = false;
-    for (unsigned i = 0; i < *seenCount && !queued; ++i)
-      queued = seen[i].a == item.a && seen[i].b == item.b &&
-        seen[i].c == item.c;
-    if (queued)
-      continue;
-    if (*seenCount < seenCapacity)
-      seen[(*seenCount)++] = item;
-    engine->prefetch->post(item);
+    if (span_set_add(seen, item))
+      engine->prefetch->post(item);
   }
 }
 
@@ -2937,22 +2958,24 @@ void queue_prefetch(struct Engine *engine)
   if (!engine->prefetch)
     return;
   const struct XpDeviceProfile *profile = xp_profile(&engine->rom);
-  static thread_local BackgroundWorker::Item seen[512];
+  static thread_local struct SpanSet seen;
   for (unsigned part = 0; part < kParts; ++part) {
     if (!(marked & (UINT32_C(1) << part)) || part == profile->rhythmPartIndex)
       continue;
-    unsigned count = 0;
+    std::memset(seen.slot, 0, sizeof seen.slot);
+    seen.count = 0;
     int keyShift = (int)(int8_t)engine->parts[part]
       .part[profile->partFieldKeyShift];
     for (unsigned t = 0; t < XP_JV1080_TONES_PER_PATCH; ++t)
       queue_record(engine, &profile->toneFields, engine->parts[part].tone[t],
-                   keyShift, seen, &count, 512u, 0u, 128u);
+                   keyShift, &seen, 0u, 128u);
   }
   if (marked & (UINT32_C(1) << kParts)) {
-    unsigned count = 0;
+    std::memset(seen.slot, 0, sizeof seen.slot);
+    seen.count = 0;
     for (unsigned k = 0; k < kRhythmKeys; ++k)
       queue_record(engine, &profile->rhythmNoteFields, engine->rhythm.note[k],
-                   0, seen, &count, 512u, profile->rhythmFirstKey + k, 1u);
+                   0, &seen, profile->rhythmFirstKey + k, 1u);
   }
 }
 
