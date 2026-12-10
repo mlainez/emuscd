@@ -144,6 +144,7 @@ inline int WaveOscillator::_render(Pitch *pitch, float bendScale,
   const int sampleEnd = _sampleEnd;
   const int loopStart = _loopStart;
   const bool firstRun = !_firstRunComplete;
+  Pitch::Increments increments = pitch->begin_increments();
   float phase = _phase;
   int index = _index;
   int i = first;
@@ -168,11 +169,12 @@ inline int WaveOscillator::_render(Pitch *pitch, float bendScale,
     }
     out[i] = _interpolate(s0, s1, s2, s3, phase);
 
-    phase += bendScale * pitch->get_phase_increment();
+    phase += bendScale * increments.next();
     while (phase >= 1.0f) {
       phase -= 1.0f;
 
       if (firstRun && index >= sampleEnd) {
+        pitch->end_increments(increments);
         _phase = phase;
         _index = index;
         return i;
@@ -184,6 +186,7 @@ inline int WaveOscillator::_render(Pitch *pitch, float bendScale,
     }
   }
 
+  pitch->end_increments(increments);
   _phase = phase;
   _index = index;
   return 256;
