@@ -26,6 +26,9 @@ libemusc/src/libemusc.dynlib
 
 .qt/
 
+# Editor tooling state (clangd index)
+.cache/
+
 install_manifest*.txt
 emusc*.deb
 libemusc*.deb
